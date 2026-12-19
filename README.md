@@ -1,5 +1,16 @@
 # Oversteer - Steering Wheel Manager for Linux
 
+> **Rust + Tauri rewrite (work in progress).** This fork is being ported to Rust
+> with a Tauri UI; see `PLANO-MIGRACAO-RUST-TAURI.md`. The Python app below still
+> works. The new code lives in `crates/` (core library and CLI) and `app/` (Tauri):
+>
+> ```
+> cargo test --workspace                         # core tests
+> cargo run -p oversteer-cli -- --supported      # CLI
+> cd app && pnpm install && pnpm tauri dev       # desktop app
+> ```
+
+
 <p align="center">
   <img src="data/oversteer-readme.png">
 </p>

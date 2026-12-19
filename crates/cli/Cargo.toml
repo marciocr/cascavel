@@ -1,0 +1,14 @@
+[package]
+name = "oversteer-cli"
+description = "Oversteer command line"
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+
+[[bin]]
+name = "oversteer"
+path = "src/main.rs"
+
+[dependencies]
+oversteer-core.workspace = true
+clap = { version = "4", features = ["derive"] }

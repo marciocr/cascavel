@@ -1,0 +1,21 @@
+[package]
+name = "oversteer-app"
+description = "Oversteer desktop app (Tauri)"
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+
+[lib]
+# The `_lib` suffix avoids a name clash with the bin on Windows
+# (https://github.com/rust-lang/cargo/issues/8519).
+name = "oversteer_app_lib"
+crate-type = ["staticlib", "cdylib", "rlib"]
+
+[build-dependencies]
+tauri-build = { version = "2", features = [] }
+
+[dependencies]
+oversteer-core.workspace = true
+tauri = { version = "2", features = [] }
+serde = { version = "1", features = ["derive"] }
+serde_json = "1"
