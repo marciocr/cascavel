@@ -34,6 +34,7 @@ class DeviceManager:
             wid.LG_WFF: 180,
             wid.LG_WFFG: 180,
             wid.LG_WFG: 180,
+            wid.MS_SWFFW: 240,
             wid.TM_F458: 240,
             wid.TM_FFRW: 180,
             wid.TM_T150: 1080,

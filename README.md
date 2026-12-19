@@ -48,6 +48,7 @@ default in-kernel module:
 - G920 Driving Force Racing Wheel
 - Logitech G923 for XBox (since Linux 6.3)
 - OpenFFBoard, (https://github.com/Ultrawipf/OpenFFBoard).
+- Microsoft SideWinder Force Feedback Wheel (USB, FF gain/autocenter via hid-pidff).
 
 Wheels using the Logitech driver (except XBOX/PC versions) can get improved
 support using [new-lg4ff](https://github.com/berarma/new-lg4ff), with more

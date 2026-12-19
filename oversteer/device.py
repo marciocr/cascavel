@@ -31,6 +31,7 @@ class Device:
         self.name = None
         self.ready = True
         self.max_range = None
+        self.absinfo_cache = {}
 
         self.set(data)
 
@@ -369,6 +370,23 @@ class Device:
                 self.input_device = InputDevice(self.dev_name)
         return self.input_device
 
+    def get_absinfo(self, code):
+        if code not in self.absinfo_cache:
+            input_device = self.get_input_device()
+            if input_device is None:
+                return None
+            try:
+                self.absinfo_cache[code] = input_device.absinfo(code)
+            except OSError:
+                return None
+        return self.absinfo_cache[code]
+
+    def scale_axis(self, code, value, out_max):
+        absinfo = self.get_absinfo(code)
+        if absinfo is None or absinfo.max <= absinfo.min:
+            return value
+        return int(round((value - absinfo.min) * out_max / (absinfo.max - absinfo.min)))
+
     def get_capabilities(self):
         return self.get_input_device().capabilities()
 
@@ -401,6 +419,20 @@ class Device:
                     event.code = event.code - ecodes.BTN_GEAR_DOWN + ecodes.BTN_TRIGGER
 
         if event.type != ecodes.EV_ABS:
+            return event
+
+        if self.usb_id == wid.MS_SWFFW:
+            # Microsoft SideWinder Force Feedback Wheel: steering on ABS_X,
+            # throttle on ABS_Y and brake on ABS_RZ (hid-pidff, generic HID).
+            # Ranges come from the device, so scale them to what Oversteer expects.
+            # Pedals report max when released, which is what Oversteer expects.
+            if event.code == ecodes.ABS_X:
+                event.value = self.scale_axis(ecodes.ABS_X, event.value, 65535)
+            elif event.code == ecodes.ABS_Y:
+                event.value = self.scale_axis(ecodes.ABS_Y, event.value, 255)
+                event.code = ecodes.ABS_Z
+            elif event.code == ecodes.ABS_RZ:
+                event.value = self.scale_axis(ecodes.ABS_RZ, event.value, 255)
             return event
 
         if self.usb_id in [wid.LG_WFF]:
