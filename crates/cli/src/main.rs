@@ -7,7 +7,7 @@ use std::time::Duration;
 
 use clap::{ArgAction, Parser};
 use oversteer_core::{
-    apply, list_wheels, spawn_reader, Control, Profile, Store, WheelInfo, WHEELS,
+    apply, bench, list_wheels, spawn_reader, Control, Profile, Store, WheelInfo, WHEELS,
 };
 
 fn percent() -> clap::builder::RangedI64ValueParser<u8> {
@@ -74,6 +74,28 @@ struct Args {
     /// Print live input until Ctrl+C.
     #[arg(long)]
     monitor: bool,
+
+    /// Analyze a test CSV (from this app or the Python one) and print the results.
+    #[arg(long, value_name = "CSV")]
+    analyze: Option<PathBuf>,
+    /// Wheel rotation range for --analyze, in degrees (default: the connected wheel's).
+    #[arg(long, value_name = "DEGREES")]
+    wheel_range: Option<u16>,
+    /// Print results as JSON.
+    #[arg(long)]
+    json: bool,
+    /// Run the force feedback performance tests (the wheel moves on its own).
+    #[arg(long)]
+    bench: bool,
+    /// With --bench: also save the raw test data to this CSV.
+    #[arg(long, value_name = "CSV")]
+    export: Option<PathBuf>,
+
+    /// Run this command after applying the settings, and exit with its
+    /// status (companion mode). In Steam launch options:
+    /// `oversteer -p <profile> -- %command%`
+    #[arg(last = true, value_name = "COMMAND")]
+    command: Vec<String>,
 }
 
 impl Args {
@@ -130,6 +152,20 @@ fn run(args: Args) -> Result<(), String> {
         }
         return Ok(());
     }
+    if let Some(csv) = &args.analyze {
+        let text = std::fs::read_to_string(csv).map_err(|e| format!("{}: {e}", csv.display()))?;
+        let raw = bench::from_csv(&text).map_err(|e| format!("{}: {e}", csv.display()))?;
+        let range = match args.wheel_range {
+            Some(r) => r,
+            None => pick(args.device.clone())
+                .map(|w| w.max_range)
+                .map_err(|e| format!("{e} (or pass --wheel-range)"))?,
+        };
+        let report =
+            bench::analyze(&raw, range as f64).ok_or("the wheel didn't move in the step test")?;
+        print_metrics(&report.metrics, args.json);
+        return Ok(());
+    }
     let store = Store::default();
     if args.profiles {
         for name in store.list().map_err(|e| e.to_string())? {
@@ -147,7 +183,16 @@ fn run(args: Args) -> Result<(), String> {
     };
     settings.merge(&args.overrides());
 
-    let wheel = pick(args.device.clone())?;
+    let wheel = match pick(args.device.clone()) {
+        Ok(w) => w,
+        // Companion mode still starts the game without a wheel, like the
+        // Python app.
+        Err(e) if !args.command.is_empty() => {
+            eprintln!("oversteer: {e}; starting the command anyway");
+            return run_command(&args.command);
+        }
+        Err(e) => return Err(e),
+    };
     if settings != Profile::default() {
         let mut ctl = Control::open(&wheel.devnode)
             .map_err(|e| format!("{}: {e}", wheel.devnode.display()))?;
@@ -164,6 +209,12 @@ fn run(args: Args) -> Result<(), String> {
         }
     }
 
+    if args.bench {
+        return run_bench(&wheel, args.export.as_deref(), args.json);
+    }
+    if !args.command.is_empty() {
+        return run_command(&args.command);
+    }
     if args.monitor {
         let _reader = spawn_reader(&wheel, Duration::from_millis(100), |s| {
             println!(
@@ -177,6 +228,101 @@ fn run(args: Args) -> Result<(), String> {
         }
     }
     Ok(())
+}
+
+/// Runs the game (or any command): a single argument goes through the
+/// shell, several are run as-is (Steam's `%command%` expands to several).
+fn run_command(command: &[String]) -> Result<(), String> {
+    let mut cmd = if command.len() == 1 {
+        let mut c = std::process::Command::new("sh");
+        c.arg("-c").arg(&command[0]);
+        c
+    } else {
+        let mut c = std::process::Command::new(&command[0]);
+        c.args(&command[1..]);
+        c
+    };
+    let status = cmd.status().map_err(|e| format!("{}: {e}", command[0]))?;
+    match status.code() {
+        Some(0) => Ok(()),
+        Some(code) => std::process::exit(code),
+        None => Err(format!("{} was killed by a signal", command[0])),
+    }
+}
+
+/// The three tests, with prompts on the terminal. Enter (or any wheel
+/// button) is the "action" of the first test.
+fn run_bench(
+    wheel: &WheelInfo,
+    export: Option<&std::path::Path>,
+    json: bool,
+) -> Result<(), String> {
+    use bench::run::{run_all, Progress, Signals};
+    use std::io::Write;
+    use std::sync::atomic::Ordering;
+
+    let signals = Signals::default();
+    let action = signals.action.clone();
+    std::thread::spawn(move || {
+        let mut line = String::new();
+        while std::io::stdin().read_line(&mut line).is_ok_and(|n| n > 0) {
+            action.store(true, Ordering::Relaxed);
+            line.clear();
+        }
+    });
+
+    eprintln!(
+        "Force feedback tests on {} ({}°).",
+        wheel.name, wheel.max_range
+    );
+    eprintln!("Clear the space around the wheel; in tests 2 and 3 it turns on its own.");
+    let mut last_pct = -1.0;
+    let raw = run_all(wheel, &signals, |p| match p {
+        Progress::Preparing { test } => eprintln!("\nTest {test}/3: centering the wheel…"),
+        Progress::WaitingStart => eprintln!(
+            "Test 1/3, lowest force: rest your hands lightly on the wheel and press Enter (or a wheel button) to start.\n\
+             Press again as soon as you feel the wheel move."
+        ),
+        Progress::Feeling { level_percent } => {
+            if level_percent - last_pct >= 0.5 {
+                last_pct = level_percent;
+                eprint!("\r  force {level_percent:4.1} %");
+                let _ = std::io::stderr().flush();
+            }
+        }
+        Progress::Running { test } => eprintln!("\nTest {test}/3 running: hands off the wheel…"),
+    })
+    .map_err(|e| format!("test: {e}"))?;
+
+    if let Some(path) = export {
+        std::fs::write(path, bench::to_csv(&raw))
+            .map_err(|e| format!("{}: {e}", path.display()))?;
+        eprintln!("Raw data saved to {}", path.display());
+    }
+    let report = bench::analyze(&raw, wheel.max_range as f64)
+        .ok_or("the wheel didn't move: check that it's powered and free to turn")?;
+    eprintln!();
+    print_metrics(&report.metrics, json);
+    Ok(())
+}
+
+fn print_metrics(m: &bench::Metrics, json: bool) {
+    if json {
+        println!("{}", serde_json::to_string_pretty(m).unwrap_or_default());
+        return;
+    }
+    let opt = |v: Option<f64>| v.map_or("—".to_owned(), |v| format!("{v:.0}"));
+    println!("Latency            {} ms", opt(m.latency_ms));
+    println!("Max. velocity      {:.0} RPM", m.max_velocity_rpm);
+    println!("Mean accel.        {} RPM/s", opt(m.mean_accel));
+    println!("Mean decel.        {:.0} RPM/s", m.mean_decel);
+    println!("Max. accel.        {:.0} RPM/s", m.max_accel);
+    println!("Time to max accel. {:.0} ms", m.time_to_max_accel_ms);
+    println!("Max. decel.        {:.0} RPM/s", m.max_decel);
+    println!("Time to max decel. {:.0} ms", m.time_to_max_decel_ms);
+    println!("Residual decel.    {:.0} RPM/s", m.residual_decel);
+    println!("Estimated SNR      {:.0} dB", m.estimated_snr_db);
+    println!("Min. force level   {:.1} %", m.minimum_level_percent);
 }
 
 fn main() -> ExitCode {

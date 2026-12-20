@@ -3,6 +3,7 @@
   import { listen } from "@tauri-apps/api/event";
   import { ask, open, save } from "@tauri-apps/plugin-dialog";
   import { onMount } from "svelte";
+  import Bench from "$lib/Bench.svelte";
 
   type Wheel = { devnode: string; id: string; name: string; model: string; max_range: number };
   type Caps = { gain: boolean; autocenter: boolean };
@@ -49,6 +50,7 @@
 
   let wheels = $state<Wheel[]>([]);
   let status = $state<Status | null>(null);
+  let tab = $state<"wheel" | "bench">("wheel");
   let input = $state<Input>({ ...RELEASED });
   let error = $state("");
   let seenButtons = $state(12);
@@ -229,6 +231,11 @@
       <span>Oversteer</span>
     </div>
 
+    <nav class="tabs" aria-label="Seções">
+      <button class:on={tab === "wheel"} onclick={() => (tab = "wheel")}>Volante</button>
+      <button class:on={tab === "bench"} onclick={() => (tab = "bench")}>Testes de FFB</button>
+    </nav>
+
     <div class="device">
       {#if wheels.length > 0}
         <span class="dot ok"></span>
@@ -251,6 +258,13 @@
     <div class="banner">{error || status?.error}</div>
   {/if}
 
+  {#if tab === "bench"}
+    <Bench
+      wheelName={selected?.name ?? null}
+      canRun={!!selected && !!status?.caps?.autocenter}
+      tauri={TAURI}
+    />
+  {:else}
   {#if selected && status}
     <div class="profilebar">
       <span class="pb-label">Perfil</span>
@@ -431,6 +445,7 @@
       </section>
     </main>
   {/if}
+  {/if}
 </div>
 
 <style>
@@ -461,6 +476,12 @@
   }
   .brand { display: flex; align-items: center; gap: 10px; font-weight: 650; font-size: 16px; letter-spacing: -0.01em; }
   .logo { width: 22px; height: 22px; color: var(--accent); }
+  .tabs { display: flex; gap: 4px; background: #11141a; border: 1px solid var(--line); border-radius: 10px; padding: 3px; }
+  .tabs button {
+    font: inherit; font-size: 13px; color: var(--muted); background: none; border: 0;
+    padding: 6px 14px; border-radius: 7px; cursor: pointer;
+  }
+  .tabs button.on { background: var(--card); color: var(--text); box-shadow: 0 0 0 1px var(--line); }
   .device { display: flex; align-items: center; gap: 10px; }
   .dot { width: 8px; height: 8px; border-radius: 50%; background: #4a5060; }
   .dot.ok { background: var(--throttle); box-shadow: 0 0 8px var(--throttle); }

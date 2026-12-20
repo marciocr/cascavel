@@ -9,6 +9,10 @@
 > cargo run -p oversteer-cli -- --supported      # CLI
 > cd app && pnpm install && pnpm tauri dev       # desktop app
 > ```
+>
+> Companion mode, e.g. in Steam launch options: `oversteer -p MyProfile -- %command%`.
+> Force feedback tests: `oversteer --bench --export run.csv`, or the "Testes de FFB"
+> tab in the app; `oversteer --analyze run.csv` also reads the Python app's CSVs.
 
 
 <p align="center">

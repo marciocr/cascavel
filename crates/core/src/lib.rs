@@ -1,5 +1,6 @@
 //! Oversteer core: everything that talks to the wheel, with no UI.
 
+pub mod bench;
 pub mod device;
 pub mod ids;
 pub mod manager;

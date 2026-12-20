@@ -103,6 +103,12 @@ oversteer-rs/                    (workspace Cargo)
 - Gráficos no frontend com uPlot ou Chart.js.
 - Modo `oversteer -- comando` para usar como opção de lançamento na Steam.
 
+**Feito:** `core::bench` (sinal, análise, CSV compatível com o app Python, os três
+testes com efeitos FF do evdev). As métricas batem com as do Python em um CSV
+sintético (teste `bench_python_parity`) e numa medição real do SideWinder. Os
+gráficos acabaram em SVG próprio, sem biblioteca. No CLI: `--bench`, `--analyze`,
+`--export` e `-- comando`.
+
 ## 5. Riscos e decisões
 
 - **Overlay no Wayland:** janela "sempre no topo" e transparente funciona no X11. No Wayland depende do compositor, e o KDE costuma aceitar. Se falhar, uma alternativa é mostrar o range por notificação.

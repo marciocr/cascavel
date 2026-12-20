@@ -2166,6 +2166,7 @@ version = "0.1.0"
 dependencies = [
  "clap",
  "oversteer-core",
+ "serde_json",
 ]
 
 [[package]]

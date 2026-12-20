@@ -9,6 +9,11 @@ use std::path::PathBuf;
 use std::sync::Mutex;
 use std::time::Duration;
 
+use oversteer_core::bench::{
+    self,
+    run::{run_all, Progress, Signals},
+    RawData, Report,
+};
 use oversteer_core::{
     apply, list_wheels, spawn_reader, AppPrefs, Control, FfCaps, Profile, Reader, Store, WheelInfo,
 };
@@ -44,6 +49,11 @@ struct Inner {
     /// Settings the last applied profile had that this wheel can't change.
     unsupported: Vec<&'static str>,
     error: Option<String>,
+    /// The FFB test in progress, if any.
+    bench: Option<Signals>,
+    /// Last test data and its analysis (from a run or an imported CSV).
+    bench_raw: Option<RawData>,
+    bench_report: Option<Report>,
 }
 
 struct AppState(Mutex<Inner>);
@@ -368,6 +378,127 @@ fn export_profile(state: Cmd, name: String, path: PathBuf) -> Result<(), String>
     inner.store.export(&name, &path).map_err(err)
 }
 
+/// Progress of the FFB tests, sent as the `bench` event.
+#[derive(Clone, Serialize)]
+#[serde(tag = "kind", rename_all = "snake_case")]
+enum BenchEvent {
+    Progress(Progress),
+    Done { report: Box<Report> },
+    Failed { message: String },
+    Cancelled,
+}
+
+/// Starts the three tests on the selected wheel in the background.
+/// Progress and the result arrive as `bench` events.
+#[tauri::command]
+fn bench_start(app: AppHandle, state: Cmd) -> Result<(), String> {
+    let mut inner = state.0.lock().unwrap();
+    if inner.bench.is_some() {
+        return Err("os testes já estão rodando".into());
+    }
+    let wheel = inner.selected.clone().ok_or("nenhum volante selecionado")?;
+    let signals = Signals::default();
+    inner.bench = Some(signals.clone());
+    drop(inner);
+
+    std::thread::Builder::new()
+        .name("oversteer-bench-run".into())
+        .spawn(move || {
+            let emitter = app.clone();
+            let result = run_all(&wheel, &signals, move |p| {
+                let _ = emitter.emit("bench", BenchEvent::Progress(p));
+            });
+
+            let state = app.state::<AppState>();
+            let mut inner = state.0.lock().unwrap();
+            inner.bench = None;
+            // Back to the user's FF settings (the run forced 100 % / 0).
+            let (gain, autocenter) = (
+                inner.settings.ff_gain.unwrap_or(100),
+                inner.settings.autocenter.unwrap_or(0),
+            );
+            if let Some(ctl) = inner.control.as_mut() {
+                let caps = ctl.caps();
+                if caps.gain {
+                    let _ = ctl.set_gain(gain);
+                }
+                if caps.autocenter {
+                    let _ = ctl.set_autocenter(autocenter);
+                }
+            }
+            let event = match result {
+                Ok(raw) => match bench::analyze(&raw, wheel.max_range as f64) {
+                    Some(report) => {
+                        inner.bench_raw = Some(raw);
+                        inner.bench_report = Some(report.clone());
+                        BenchEvent::Done { report: Box::new(report) }
+                    }
+                    None => BenchEvent::Failed {
+                        message: "O volante não se mexeu. Confira se a fonte está ligada e se ele gira livre."
+                            .into(),
+                    },
+                },
+                Err(e) if e.kind() == std::io::ErrorKind::Interrupted => BenchEvent::Cancelled,
+                Err(e) => BenchEvent::Failed { message: e.to_string() },
+            };
+            let _ = app.emit("bench", event);
+        })
+        .map_err(err)?;
+    Ok(())
+}
+
+/// The user's "go" / "I felt it" in the first test (a wheel button works too).
+#[tauri::command]
+fn bench_action(state: Cmd) {
+    if let Some(s) = &state.0.lock().unwrap().bench {
+        s.action.store(true, std::sync::atomic::Ordering::Relaxed);
+    }
+}
+
+#[tauri::command]
+fn bench_cancel(state: Cmd) {
+    if let Some(s) = &state.0.lock().unwrap().bench {
+        s.cancel.store(true, std::sync::atomic::Ordering::Relaxed);
+    }
+}
+
+/// Last results, if any; `running` tells whether a run is in progress.
+#[derive(Serialize)]
+struct BenchState {
+    running: bool,
+    report: Option<Report>,
+}
+
+#[tauri::command]
+fn bench_last(state: Cmd) -> BenchState {
+    let inner = state.0.lock().unwrap();
+    BenchState {
+        running: inner.bench.is_some(),
+        report: inner.bench_report.clone(),
+    }
+}
+
+/// Loads test data from a CSV (this app's or the Python app's).
+#[tauri::command]
+fn bench_import(state: Cmd, path: PathBuf) -> Result<Report, String> {
+    let text = std::fs::read_to_string(&path).map_err(|e| format!("{}: {e}", path.display()))?;
+    let raw = bench::from_csv(&text)?;
+    let mut inner = state.0.lock().unwrap();
+    let range = inner.selected.as_ref().map_or(900, |w| w.max_range);
+    let report = bench::analyze(&raw, range as f64)
+        .ok_or("o arquivo não tem movimento do volante no teste de degrau")?;
+    inner.bench_raw = Some(raw);
+    inner.bench_report = Some(report.clone());
+    Ok(report)
+}
+
+#[tauri::command]
+fn bench_export(state: Cmd, path: PathBuf) -> Result<(), String> {
+    let inner = state.0.lock().unwrap();
+    let raw = inner.bench_raw.as_ref().ok_or("não há dados de teste")?;
+    std::fs::write(&path, bench::to_csv(raw)).map_err(|e| format!("{}: {e}", path.display()))
+}
+
 #[cfg_attr(mobile, tauri::mobile_entry_point)]
 pub fn run() {
     tauri::Builder::default()
@@ -384,6 +515,9 @@ pub fn run() {
             settings: defaults(),
             unsupported: Vec::new(),
             error: None,
+            bench: None,
+            bench_raw: None,
+            bench_report: None,
         })))
         .setup(|app| {
             let handle = app.handle().clone();
@@ -405,7 +539,13 @@ pub fn run() {
             rename_profile,
             delete_profile,
             import_profile,
-            export_profile
+            export_profile,
+            bench_start,
+            bench_action,
+            bench_cancel,
+            bench_last,
+            bench_import,
+            bench_export
         ])
         .run(tauri::generate_context!())
         .expect("error while running tauri application");
