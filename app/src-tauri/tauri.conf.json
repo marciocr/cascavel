@@ -16,6 +16,24 @@
         "width": 960,
         "height": 640,
         "label": "main"
+      },
+      {
+        "label": "overlay",
+        "title": "Oversteer overlay",
+        "url": "/overlay",
+        "width": 230,
+        "height": 92,
+        "x": 24,
+        "y": 24,
+        "visible": false,
+        "transparent": true,
+        "decorations": false,
+        "shadow": false,
+        "alwaysOnTop": true,
+        "skipTaskbar": true,
+        "resizable": false,
+        "focus": false,
+        "visibleOnAllWorkspaces": true
       }
     ],
     "security": {

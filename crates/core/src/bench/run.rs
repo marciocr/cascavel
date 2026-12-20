@@ -358,39 +358,51 @@ impl Bench<'_> {
 }
 
 /// Runs the three tests. Sets FF gain to 100 % and autocenter to 0 for the
-/// run; the caller restores its own settings afterwards.
+/// run (the caller restores its own settings afterwards), and the range to
+/// 900° on wheels that have it, put back here when the run ends.
 pub fn run_all(
     wheel: &WheelInfo,
     signals: &Signals,
     mut progress: impl FnMut(Progress),
 ) -> io::Result<RawData> {
-    let mut ctl = Control::open(&wheel.devnode)?;
+    let mut ctl = Control::for_wheel(wheel)?;
     let caps = ctl.caps();
-    if caps.gain {
-        ctl.set_gain(100)?;
-    }
     if !caps.autocenter {
         return Err(io::Error::new(
             io::ErrorKind::Unsupported,
             "this wheel has no autocenter",
         ));
     }
-    ctl.set_autocenter(0)?;
+    let old_range = ctl.sysfs().and_then(|s| s.range());
+    if let (Some(s), Some(_)) = (ctl.sysfs(), old_range) {
+        s.set_range(900)?;
+    }
+    let sysfs = ctl.sysfs().cloned();
+    let result = (|| {
+        if caps.gain {
+            ctl.set_gain(100)?;
+        }
+        ctl.set_autocenter(0)?;
 
-    let mut bench = Bench {
-        ff: RawDevice::open(&wheel.devnode)?,
-        ctl,
-        cap: Capture::start(wheel, signals)?,
-        signals,
-    };
-    let minimum_level = bench.min_torque(&mut progress)?;
-    let (linear_input, linear_output) = bench.linear(&mut progress)?;
-    let (step_input, step_output) = bench.step(&mut progress)?;
-    Ok(RawData {
-        minimum_level,
-        linear_input,
-        linear_output,
-        step_input,
-        step_output,
-    })
+        let mut bench = Bench {
+            ff: RawDevice::open(&wheel.devnode)?,
+            ctl,
+            cap: Capture::start(wheel, signals)?,
+            signals,
+        };
+        let minimum_level = bench.min_torque(&mut progress)?;
+        let (linear_input, linear_output) = bench.linear(&mut progress)?;
+        let (step_input, step_output) = bench.step(&mut progress)?;
+        Ok(RawData {
+            minimum_level,
+            linear_input,
+            linear_output,
+            step_input,
+            step_output,
+        })
+    })();
+    if let (Some(s), Some(r)) = (sysfs, old_range) {
+        let _ = s.set_range(r);
+    }
+    result
 }

@@ -5,8 +5,20 @@
   import { onMount } from "svelte";
   import Bench from "$lib/Bench.svelte";
 
-  type Wheel = { devnode: string; id: string; name: string; model: string; max_range: number };
-  type Caps = { gain: boolean; autocenter: boolean };
+  type Wheel = { devnode: string; id: string; name: string; model: string; max_range: number; simulated?: boolean };
+  type SysfsCaps = {
+    mode: boolean; range: boolean; combine_pedals: boolean; gain: boolean; autocenter: boolean;
+    spring_level: boolean; damper_level: boolean; friction_level: boolean; ffb_leds: boolean;
+    peak_ffb_level: boolean;
+  };
+  type Caps = { gain: boolean; autocenter: boolean; sysfs: SysfsCaps };
+  type Settings = {
+    mode: string | null; range: number | null; combine_pedals: number | null;
+    spring_level: number | null; damper_level: number | null; friction_level: number | null;
+    ffb_leds: number | null; ffb_overlay: boolean | null; range_overlay: string | null;
+    use_buttons: boolean | null;
+  };
+  type Mode = { id: string; name: string; selected: boolean };
   type Status = {
     selected: Wheel | null;
     caps: Caps | null;
@@ -18,6 +30,12 @@
     dirty: boolean;
     unsupported: string[];
     error: string | null;
+    settings: Settings;
+    modes: Mode[];
+    permission_problems: string[];
+    buttons: { toggle: number[]; actions: (number | null)[] };
+    button_setup: number | null;
+    grabbed: boolean;
   };
   type Input = {
     steering: number;
@@ -48,6 +66,20 @@
     ff_gain: "ganho",
   };
 
+  const SETUP_PROMPTS = [
+    "Segure no volante o botão (ou os botões juntos) que liga o modo de botões, e solte",
+    "Aperte o botão para 270°",
+    "Aperte o botão para 360°",
+    "Aperte o botão para 540°",
+    "Aperte o botão para 900°",
+    "Aperte o botão para +10°",
+    "Aperte o botão para −10°",
+    "Aperte o botão para +90°",
+    "Aperte o botão para −90°",
+  ];
+  const PEDALS = ["Separados", "Acelerador + freio", "Acelerador + embreagem"];
+  const buttonName = (b: number) => (b >= 100 ? ["D-pad ←", "D-pad →", "D-pad ↑", "D-pad ↓"][b - 100] : `B${b}`);
+
   let wheels = $state<Wheel[]>([]);
   let status = $state<Status | null>(null);
   let tab = $state<"wheel" | "bench">("wheel");
@@ -61,8 +93,10 @@
 
   let selected = $derived(status?.selected ?? null);
   let maxRange = $derived(selected?.max_range ?? 900);
-  // Steering: 0..65535 → degrees within the wheel's physical range.
-  let angle = $derived(((input.steering - 32768) / 32768) * (maxRange / 2));
+  // Steering: 0..65535 → degrees within the range the wheel is set to
+  // (its physical range when it can't be changed).
+  let range = $derived(status?.settings?.range ?? maxRange);
+  let angle = $derived(((input.steering - 32768) / 32768) * (range / 2));
   let pedal = (v: number) => Math.round(((255 - v) / 255) * 100);
   let pressed = (i: number) => (input.buttons & (1 << i)) !== 0;
 
@@ -76,15 +110,34 @@
   // so the UI can be worked on without hardware.
   function demo() {
     const w: Wheel = {
-      devnode: "/dev/input/demo", id: "045e:0034",
-      name: "Demo — Microsoft SideWinder Force Feedback Wheel (USB)",
-      model: "Microsoft SideWinder Force Feedback Wheel", max_range: 240,
+      devnode: "/dev/input/demo", id: "046d:c24f",
+      name: "Demo — Logitech G29 Driving Force Racing Wheel",
+      model: "Logitech G29 Driving Force Racing Wheel", max_range: 900,
     };
     wheels = [w];
+    const all = {
+      mode: true, range: true, combine_pedals: true, gain: true, autocenter: true, spring_level: true,
+      damper_level: true, friction_level: true, ffb_leds: true, peak_ffb_level: true,
+    };
     status = {
-      selected: w, caps: { gain: true, autocenter: true }, gain: 100, autocenter: 0,
+      selected: w, caps: { gain: true, autocenter: true, sysfs: all }, gain: 100, autocenter: 0,
       center_wheel: false, profiles: ["Assetto Corsa", "DiRT Rally 2.0", "WRC 8"],
-      profile: "WRC 8", dirty: false, unsupported: ["range"], error: null,
+      profile: "WRC 8", dirty: false, unsupported: [], error: null,
+      settings: {
+        mode: "G29", range: 540, combine_pedals: 0, spring_level: 30, damper_level: 30, friction_level: 30,
+        ffb_leds: 1, ffb_overlay: false, range_overlay: "auto", use_buttons: true,
+      },
+      modes: [
+        { id: "DF-EX", name: "Driving Force / Formula EX", selected: false },
+        { id: "DFP", name: "Driving Force Pro", selected: false },
+        { id: "G25", name: "G25 Racing Wheel", selected: false },
+        { id: "DFGT", name: "Driving Force GT", selected: false },
+        { id: "G27", name: "G27 Racing Wheel", selected: false },
+        { id: "G29", name: "G29 Racing Wheel", selected: true },
+      ],
+      permission_problems: ["range", "alternate_modes"],
+      buttons: { toggle: [4, 5], actions: [0, 1, 2, 3, 100, 101, 102, 103] },
+      button_setup: null, grabbed: false,
     };
     const t0 = performance.now();
     const id = setInterval(() => {
@@ -140,6 +193,13 @@
     if (cmd === "set_ff_gain") status.gain = value;
     else status.autocenter = value;
     run(cmd, { value });
+  }
+
+  /** Changes one profile setting by key (see `set_setting`). */
+  function set(key: keyof Settings, value: number | string | boolean) {
+    if (!status) return;
+    status.settings = { ...status.settings, [key]: typeof value === "boolean" && key === "ffb_leds" ? +value : value };
+    run("set_setting", { key, value });
   }
 
   function setCenterWheel(value: boolean) {
@@ -323,6 +383,13 @@
         {status.unsupported.map((k) => SETTING_NAMES[k] ?? k).join(", ")}.
       </div>
     {/if}
+    {#if status.permission_problems.length > 0}
+      <div class="note">
+        Sem permissão para mudar os ajustes do driver ({status.permission_problems.join(", ")}). Instale as regras
+        udev que vêm com o Oversteer e reconecte o volante:
+        <code>sudo cp data/udev/*.rules /etc/udev/rules.d/ &amp;&amp; sudo udevadm control --reload &amp;&amp; sudo udevadm trigger</code>
+      </div>
+    {/if}
   {/if}
 
   {#if !selected}
@@ -337,10 +404,11 @@
     </section>
   {:else}
     <main>
+      <div class="col">
       <section class="card live">
         <div class="card-head">
           <h2>Teste ao vivo</h2>
-          <span class="tag">{selected.id} · {selected.max_range}°</span>
+          <span class="tag">{selected.id} · {range}°</span>
         </div>
 
         <div class="live-grid">
@@ -387,6 +455,58 @@
         </div>
       </section>
 
+      {#if status?.caps && (status.caps.sysfs.range || status.modes.length > 0 || status.caps.sysfs.combine_pedals)}
+        {@const sc = status.caps.sysfs}
+        {@const st = status.settings}
+        <section class="card driver">
+          <div class="card-head">
+            <h2>Volante</h2>
+            {#if selected.simulated}<span class="tag sim" title="Ajustes gravados em arquivos falsos; o volante não muda">driver simulado</span>{/if}
+          </div>
+          {#if sc.range && st.range !== null}
+            <label class="slider">
+              <div class="slider-head">
+                <span>Ângulo de giro</span>
+                <span class="value">{st.range}°</span>
+              </div>
+              <input
+                type="range" min="40" max={maxRange} step="10" value={st.range}
+                style="--p: {((st.range - 40) / (maxRange - 40)) * 100}%"
+                oninput={(e) => set("range", +(e.currentTarget as HTMLInputElement).value)}
+              />
+              <div class="presets">
+                {#each [180, 270, 360, 540, 900, 1080].filter((r) => r <= maxRange) as r (r)}
+                  <button class:on={st.range === r} onclick={(e) => { e.preventDefault(); set("range", r); }}>{r}°</button>
+                {/each}
+              </div>
+            </label>
+          {/if}
+          {#if status.modes.length > 0}
+            <label class="field">
+              <span>Modo de compatibilidade</span>
+              <select value={st.mode ?? ""} onchange={(e) => set("mode", (e.currentTarget as HTMLSelectElement).value)}>
+                {#each status.modes as m (m.id)}
+                  <option value={m.id}>{m.name}</option>
+                {/each}
+              </select>
+            </label>
+            <p class="hint field-hint">Trocar o modo reconecta o volante (leva alguns segundos).</p>
+          {/if}
+          {#if sc.combine_pedals && st.combine_pedals !== null}
+            <label class="field">
+              <span>Pedais</span>
+              <select value={st.combine_pedals} onchange={(e) => set("combine_pedals", +(e.currentTarget as HTMLSelectElement).value)}>
+                {#each PEDALS as name, i (i)}
+                  <option value={i}>{name}</option>
+                {/each}
+              </select>
+            </label>
+          {/if}
+        </section>
+      {/if}
+      </div>
+
+      <div class="col">
       <section class="card ff">
         <div class="card-head">
           <h2>Force feedback</h2>
@@ -438,11 +558,103 @@
           <p class="muted">Este volante não oferece ajustes de force feedback.</p>
         {/if}
 
+        {#if status?.caps}
+          {#each [["spring_level", "Mola", "Efeito de mola que os jogos pedem."], ["damper_level", "Amortecimento", "Efeito de amortecimento que os jogos pedem."], ["friction_level", "Atrito", "Efeito de atrito que os jogos pedem."]] as [key, label, hint] (key)}
+            {@const v = status.settings[key as "spring_level"]}
+            {#if status.caps.sysfs[key as "spring_level"] && v !== null}
+              <label class="slider">
+                <div class="slider-head"><span>{label}</span><span class="value">{v}%</span></div>
+                <input
+                  type="range" min="0" max="100" step="1" value={v} style="--p: {v}%"
+                  oninput={(e) => set(key as "spring_level", +(e.currentTarget as HTMLInputElement).value)}
+                />
+                <p class="hint">{hint}</p>
+              </label>
+            {/if}
+          {/each}
+          {#if status.caps.sysfs.ffb_leds && status.settings.ffb_leds !== null}
+            <label class="toggle">
+              <div>
+                <span>LEDs mostram o FFB</span>
+                <p class="hint">Os LEDs de giro do volante acendem com a força, como um medidor.</p>
+              </div>
+              <input
+                type="checkbox" checked={!!status.settings.ffb_leds}
+                onchange={(e) => set("ffb_leds", (e.currentTarget as HTMLInputElement).checked)}
+              />
+            </label>
+          {/if}
+        {/if}
+
         <div class="info">
           <div><span class="muted">Modelo</span><span>{selected.model}</span></div>
           <div><span class="muted">Dispositivo</span><span class="mono">{selected.devnode}</span></div>
         </div>
       </section>
+
+      {#if status && (status.caps?.sysfs.range || status.caps?.sysfs.peak_ffb_level)}
+        {@const st = status.settings}
+        <section class="card extras">
+          <div class="card-head"><h2>Na tela e nos botões</h2></div>
+          {#if status.caps?.sysfs.range}
+            <label class="field">
+              <span>Mostrar o ângulo na tela</span>
+              <select value={st.range_overlay ?? "never"} onchange={(e) => set("range_overlay", (e.currentTarget as HTMLSelectElement).value)}>
+                <option value="never">Nunca</option>
+                <option value="always">Sempre</option>
+                <option value="auto">Só no modo de botões</option>
+              </select>
+            </label>
+          {/if}
+          {#if status.caps?.sysfs.peak_ffb_level}
+            <label class="toggle">
+              <div>
+                <span>Medidor de FFB na tela</span>
+                <p class="hint">Cinco luzes sobre o jogo; as da esquerda apagam quando a força satura.</p>
+              </div>
+              <input
+                type="checkbox" checked={!!st.ffb_overlay}
+                onchange={(e) => set("ffb_overlay", (e.currentTarget as HTMLInputElement).checked)}
+              />
+            </label>
+          {/if}
+          {#if status.caps?.sysfs.range}
+            <label class="toggle">
+              <div>
+                <span>Mudar o ângulo pelos botões</span>
+                <p class="hint">
+                  A combinação de alternância liga o modo de botões; nele, o jogo deixa de ver o volante e os botões
+                  mudam o ângulo.
+                </p>
+              </div>
+              <input
+                type="checkbox" checked={!!st.use_buttons}
+                onchange={(e) => set("use_buttons", (e.currentTarget as HTMLInputElement).checked)}
+              />
+            </label>
+            {#if status.button_setup !== null}
+              <div class="setup">
+                <span class="step">{status.button_setup + 1}/9</span>
+                <span>{SETUP_PROMPTS[status.button_setup]}</span>
+                <button class="ghost" onclick={() => run("button_setup", { start: false })}>Cancelar</button>
+              </div>
+            {:else}
+              <div class="button-map">
+                {#if status.buttons.toggle.length > 0}
+                  <span class="muted">
+                    Alternar: {status.buttons.toggle.map(buttonName).join(" + ")}
+                    {#if status.grabbed}<b class="grab">· modo de botões ligado</b>{/if}
+                  </span>
+                {:else}
+                  <span class="muted">Nenhum botão configurado.</span>
+                {/if}
+                <button onclick={() => run("button_setup", { start: true })}>Configurar botões…</button>
+              </div>
+            {/if}
+          {/if}
+        </section>
+      {/if}
+      </div>
     </main>
   {/if}
   {/if}
@@ -589,6 +801,26 @@
   .note {
     margin: 12px 22px 0; padding: 9px 14px; border-radius: 10px; font-size: 12px;
     background: #2a2414; border: 1px solid #4a3d1c; color: #f3d38a;
+  }
+  .tag.sim { color: #f3d38a; border-color: #4a3d1c; background: #2a2414; }
+  .col { display: grid; gap: 18px; align-content: start; min-width: 0; }
+  .presets { display: flex; flex-wrap: wrap; gap: 6px; margin-top: 10px; }
+  .presets button { padding: 4px 9px; font-size: 12px; font-variant-numeric: tabular-nums; }
+  .presets button.on { border-color: var(--accent); color: var(--accent); }
+  .field { display: flex; justify-content: space-between; align-items: center; gap: 12px; font-size: 13px; margin-bottom: 16px; }
+  .field select { max-width: 60%; }
+  .field-hint { margin: -10px 0 16px; }
+  .setup {
+    display: flex; align-items: center; gap: 10px; padding: 10px 12px; border-radius: 10px;
+    background: #14213a; border: 1px solid #23406e; font-size: 13px;
+  }
+  .setup .step { font-variant-numeric: tabular-nums; color: var(--accent); font-weight: 600; }
+  .setup span:nth-child(2) { flex: 1; }
+  .button-map { display: flex; justify-content: space-between; align-items: center; gap: 12px; font-size: 12px; }
+  .grab { color: var(--accent); font-weight: 600; }
+  .note code {
+    display: block; margin-top: 6px; padding: 6px 8px; border-radius: 6px; background: #1a160c;
+    font-family: ui-monospace, monospace; font-size: 11px; user-select: text; white-space: pre-wrap;
   }
   .toggle { display: flex; justify-content: space-between; align-items: center; gap: 16px; margin-bottom: 20px; font-size: 13px; }
   .toggle.disabled { opacity: 0.45; }

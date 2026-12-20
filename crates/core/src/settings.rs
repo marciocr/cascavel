@@ -10,10 +10,13 @@ use crate::profile::Profile;
 #[derive(Debug, Default, Clone, Serialize, PartialEq, Eq)]
 pub struct ApplyReport {
     pub applied: Vec<&'static str>,
-    /// Settings this wheel (or this version) cannot change.
+    /// Settings this wheel cannot change.
     pub unsupported: Vec<&'static str>,
     /// `(setting, error)` for writes that failed.
     pub failed: Vec<(&'static str, String)>,
+    /// The mode changed, so the wheel came back as another device
+    /// (`Control::wheel` has it).
+    pub reconnected: bool,
 }
 
 impl ApplyReport {
@@ -23,30 +26,61 @@ impl ApplyReport {
             Err(e) => self.failed.push((key, e.to_string())),
         }
     }
+
+    fn set<T>(
+        &mut self,
+        key: &'static str,
+        value: Option<T>,
+        supported: bool,
+        write: impl FnOnce(T) -> std::io::Result<()>,
+    ) {
+        if let Some(v) = value {
+            if supported {
+                let res = write(v);
+                self.result(key, res);
+            } else {
+                self.unsupported.push(key);
+            }
+        }
+    }
 }
 
-/// Applies every setting `profile` has. Settings that need the sysfs
-/// backend (Logitech/Thrustmaster/Fanatec) are reported as unsupported
-/// until it lands.
+/// Applies every setting `profile` has. Overlay and button settings are
+/// the app's business and aren't touched here.
 pub fn apply(profile: &Profile, ctl: &mut Control) -> ApplyReport {
     let mut r = ApplyReport::default();
-    let caps = ctl.caps();
 
-    let sysfs_only: [(&'static str, bool); 7] = [
-        ("mode", profile.mode.is_some()),
-        ("range", profile.range.is_some()),
-        ("combine_pedals", profile.combine_pedals.is_some()),
-        ("spring_level", profile.spring_level.is_some()),
-        ("damper_level", profile.damper_level.is_some()),
-        ("friction_level", profile.friction_level.is_some()),
-        ("ffb_leds", profile.ffb_leds.is_some()),
-    ];
-    for (key, set) in sysfs_only {
-        if set {
-            r.unsupported.push(key);
+    if let Some(mode) = &profile.mode {
+        let available = ctl
+            .sysfs()
+            .and_then(|s| s.modes())
+            .is_some_and(|m| m.iter().any(|m| &m.id == mode));
+        if !available {
+            r.unsupported.push("mode");
+        } else if ctl.sysfs().and_then(|s| s.mode()).as_ref() == Some(mode) {
+            r.applied.push("mode");
+        } else {
+            let before = ctl.wheel().map(|w| w.devnode.clone());
+            let res = ctl.set_mode(mode).map(|w| {
+                r.reconnected = Some(&w.devnode) != before.as_ref();
+            });
+            r.result("mode", res);
         }
     }
 
+    let caps = ctl.caps();
+    let sysfs = ctl.sysfs().cloned();
+    let sf = sysfs.as_ref();
+
+    r.set("range", profile.range, caps.sysfs.range, |v| {
+        sf.unwrap().set_range(v)
+    });
+    r.set(
+        "combine_pedals",
+        profile.combine_pedals,
+        caps.sysfs.combine_pedals,
+        |v| sf.unwrap().set_combine_pedals(v),
+    );
     if profile.center_wheel == Some(true) {
         if caps.autocenter {
             let res = ctl.center_wheel();
@@ -55,21 +89,31 @@ pub fn apply(profile: &Profile, ctl: &mut Control) -> ApplyReport {
             r.unsupported.push("center_wheel");
         }
     }
-    if let Some(v) = profile.autocenter {
-        if caps.autocenter {
-            let res = ctl.set_autocenter(v);
-            r.result("autocenter", res);
-        } else {
-            r.unsupported.push("autocenter");
-        }
+    r.set("autocenter", profile.autocenter, caps.autocenter, |v| {
+        ctl.set_autocenter(v)
+    });
+    r.set("ff_gain", profile.ff_gain, caps.gain, |v| ctl.set_gain(v));
+    for (key, value, supported) in [
+        (
+            "spring_level",
+            profile.spring_level,
+            caps.sysfs.spring_level,
+        ),
+        (
+            "damper_level",
+            profile.damper_level,
+            caps.sysfs.damper_level,
+        ),
+        (
+            "friction_level",
+            profile.friction_level,
+            caps.sysfs.friction_level,
+        ),
+    ] {
+        r.set(key, value, supported, |v| sf.unwrap().set_level(key, v));
     }
-    if let Some(v) = profile.ff_gain {
-        if caps.gain {
-            let res = ctl.set_gain(v);
-            r.result("ff_gain", res);
-        } else {
-            r.unsupported.push("ff_gain");
-        }
-    }
+    r.set("ffb_leds", profile.ffb_leds, caps.sysfs.ffb_leds, |v| {
+        sf.unwrap().set_ffb_leds(v != 0)
+    });
     r
 }

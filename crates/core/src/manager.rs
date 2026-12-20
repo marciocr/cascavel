@@ -18,6 +18,15 @@ pub struct WheelInfo {
     /// Model name from the supported-wheel table.
     pub model: &'static str,
     pub max_range: u16,
+    /// HID device directory, where the Logitech/Thrustmaster/Fanatec
+    /// drivers put their settings files.
+    pub sysfs: Option<PathBuf>,
+    /// USB device directory; stays the same when a mode switch makes the
+    /// wheel come back with another id.
+    #[serde(skip)]
+    pub usb_port: Option<PathBuf>,
+    /// `sysfs` is a simulated driver directory (`OVERSTEER_SIMULATE=1`).
+    pub simulated: bool,
 }
 
 fn ser_id<S: serde::Serializer>(id: &UsbId, s: S) -> Result<S::Ok, S::Error> {
@@ -61,12 +70,28 @@ pub fn list_wheels() -> std::io::Result<Vec<WheelInfo>> {
             })
             .unwrap_or_else(|| wheel.name.to_owned());
 
+        let mut sysfs = std::fs::canonicalize(dev.syspath().join("device/device")).ok();
+        let mut simulated = false;
+        let has_driver_files = sysfs.as_ref().is_some_and(|d| d.join("range").exists());
+        if crate::sysfs::simulating() && !has_driver_files {
+            if let Ok(d) = crate::sysfs::simulated_dir(id, wheel.max_range) {
+                sysfs = Some(d);
+                simulated = true;
+            }
+        }
         out.push(WheelInfo {
             devnode: devnode.to_path_buf(),
             id,
             name,
             model: wheel.name,
             max_range: wheel.max_range,
+            sysfs,
+            simulated,
+            usb_port: dev
+                .parent_with_subsystem_devtype("usb", "usb_device")
+                .ok()
+                .flatten()
+                .map(|u| u.syspath().to_path_buf()),
         });
     }
     out.sort_by(|a, b| a.devnode.cmp(&b.devnode));

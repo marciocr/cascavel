@@ -4,9 +4,12 @@
 //! - `wheels`: `WheelInfo[]` whenever the connected wheels change
 //! - `status`: `Status` whenever the selection, settings or profiles change
 //! - `input`:  `InputState` live, at most ~60 per second
+//! - `overlay`: `Overlay`, to the overlay window (range and FFB meter)
 
 use std::path::PathBuf;
-use std::sync::Mutex;
+use std::sync::atomic::{AtomicBool, AtomicI32, Ordering};
+use std::sync::mpsc::{channel, Sender};
+use std::sync::{Arc, Mutex};
 use std::time::Duration;
 
 use oversteer_core::bench::{
@@ -14,8 +17,11 @@ use oversteer_core::bench::{
     run::{run_all, Progress, Signals},
     RawData, Report,
 };
+use oversteer_core::buttons::{self, Action, ButtonConfig, ButtonHandler};
+use oversteer_core::sysfs::{ffb_meter_leds, Mode};
 use oversteer_core::{
-    apply, list_wheels, spawn_reader, AppPrefs, Control, FfCaps, Profile, Reader, Store, WheelInfo,
+    apply, list_wheels, spawn_reader_with, AppPrefs, Control, FfCaps, Profile, Reader, Store,
+    Sysfs, WheelInfo,
 };
 use serde::Serialize;
 use tauri::{AppHandle, Emitter, Manager, State};
@@ -34,6 +40,7 @@ fn defaults() -> Profile {
 }
 
 struct Inner {
+    app: AppHandle,
     wheels: Vec<WheelInfo>,
     selected: Option<WheelInfo>,
     reader: Option<Reader>,
@@ -54,6 +61,15 @@ struct Inner {
     /// Last test data and its analysis (from a run or an imported CSV).
     bench_raw: Option<RawData>,
     bench_report: Option<Report>,
+    /// Wheel buttons that change the range.
+    buttons: ButtonHandler,
+    /// Set while the buttons have the wheel grabbed.
+    grab: Arc<AtomicBool>,
+    /// Button events from the reader thread to the button thread.
+    button_tx: Sender<(u16, bool)>,
+    overlay_visible: bool,
+    /// Last steering position, for the simulated FFB meter.
+    steering: Arc<AtomicI32>,
 }
 
 struct AppState(Mutex<Inner>);
@@ -70,6 +86,27 @@ struct Status {
     dirty: bool,
     unsupported: Vec<&'static str>,
     error: Option<String>,
+    /// Every setting as it is now (`None` = this wheel doesn't have it).
+    settings: Profile,
+    modes: Vec<Mode>,
+    /// Driver settings files this user can't write (udev rules missing).
+    permission_problems: Vec<&'static str>,
+    buttons: ButtonConfig,
+    /// Step of the button setup in progress (`buttons::SETUP_STEPS`).
+    button_setup: Option<usize>,
+    grabbed: bool,
+}
+
+/// What the overlay window shows.
+#[derive(Clone, Serialize)]
+struct Overlay {
+    range: Option<u16>,
+    show_range: bool,
+    /// FFB meter LEDs as a bitmask, when the meter is on.
+    leds: Option<u8>,
+    /// The FFB meter is on.
+    meter: bool,
+    grabbed: bool,
 }
 
 fn err(e: impl std::fmt::Display) -> String {
@@ -89,31 +126,146 @@ impl Inner {
             dirty: self.profile.is_some() && self.settings != self.saved,
             unsupported: self.unsupported.clone(),
             error: self.error.clone(),
+            settings: self.settings.clone(),
+            modes: self.sysfs().and_then(|s| s.modes()).unwrap_or_default(),
+            permission_problems: self
+                .sysfs()
+                .map(|s| s.permission_problems())
+                .unwrap_or_default(),
+            buttons: self.buttons.config.clone(),
+            button_setup: self.buttons.setup_step(),
+            grabbed: self.buttons.grabbed,
         }
+    }
+
+    fn sysfs(&self) -> Option<Sysfs> {
+        self.selected.as_ref()?.sysfs.as_ref().map(Sysfs::new)
+    }
+
+    fn overlay(&self) -> Overlay {
+        let mode = self.settings.range_overlay.as_deref().unwrap_or("never");
+        Overlay {
+            range: self.settings.range,
+            show_range: self.settings.range.is_some()
+                && (mode == "always" || (mode == "auto" && self.buttons.grabbed)),
+            leds: None,
+            meter: self.settings.ffb_overlay == Some(true)
+                && self.sysfs().is_some_and(|s| s.has("peak_ffb_level")),
+            grabbed: self.buttons.grabbed,
+        }
+    }
+
+    fn overlay_wanted(&self) -> bool {
+        let o = self.overlay();
+        self.selected.is_some() && (o.show_range || o.meter)
+    }
+
+    /// Shows or hides the overlay window to match the settings.
+    ///
+    /// Window calls wait for the main thread, which may itself be waiting
+    /// for this state's lock, so they run on a thread of their own.
+    fn update_overlay(&mut self) {
+        let _ = self.app.emit_to("overlay", "overlay", self.overlay());
+        let want = self.overlay_wanted();
+        if want == self.overlay_visible {
+            return;
+        }
+        self.overlay_visible = want;
+        if let Some(win) = self.app.get_webview_window("overlay") {
+            std::thread::spawn(move || {
+                let _ = if want { win.show() } else { win.hide() };
+            });
+        }
+    }
+
+    fn start_reader(&mut self, wheel: &WheelInfo) -> Result<(), String> {
+        let emitter = self.app.clone();
+        let tx = self.button_tx.clone();
+        let steering = self.steering.clone();
+        self.reader = None;
+        self.grab.store(false, Ordering::Relaxed);
+        self.buttons.grabbed = false;
+        let r = spawn_reader_with(
+            wheel,
+            INPUT_INTERVAL,
+            move |s| {
+                steering.store(s.steering, Ordering::Relaxed);
+                let _ = emitter.emit("input", s);
+            },
+            move |b, pressed| {
+                let _ = tx.send((b, pressed));
+            },
+            Some(self.grab.clone()),
+        )
+        .map_err(|e| format!("{}: {e}", wheel.devnode.display()))?;
+        self.reader = Some(r);
+        Ok(())
+    }
+
+    /// Applies some settings and keeps track of what the wheel did with
+    /// them; follows the wheel when a mode change reconnects it.
+    fn write(&mut self, p: &Profile) {
+        let Some(ctl) = self.control.as_mut() else {
+            return;
+        };
+        let report = apply(p, ctl);
+        let new_wheel = report.reconnected.then(|| ctl.wheel().cloned()).flatten();
+        if let Some(w) = new_wheel {
+            if let Err(e) = self.start_reader(&w) {
+                self.error = Some(e);
+            }
+            // The new id should come back with the same profile.
+            self.selected = Some(w);
+            self.remember_profile();
+            let read = self.control.as_ref().map(Control::read_settings);
+            if let Some(read) = read {
+                // Whatever the profile didn't set comes from the wheel.
+                let mut s = read;
+                s.merge(&self.settings);
+                self.settings = s;
+            }
+        }
+        for k in &report.unsupported {
+            if !self.unsupported.contains(k) {
+                self.unsupported.push(k);
+            }
+        }
+        if let Some((key, e)) = report.failed.first() {
+            self.error = Some(format!("{key}: {e}"));
+        }
+        self.update_overlay();
     }
 
     fn deselect(&mut self) {
         self.reader = None;
         self.control = None;
         self.selected = None;
+        self.grab.store(false, Ordering::Relaxed);
+        self.buttons.grabbed = false;
+        self.update_overlay();
     }
 
     /// Writes the current settings to the wheel.
     fn flush(&mut self) {
-        let Some(ctl) = self.control.as_mut() else {
-            return;
-        };
-        let report = apply(&self.settings, ctl);
-        self.unsupported = report.unsupported;
-        if let Some((key, e)) = report.failed.first() {
-            self.error = Some(format!("{key}: {e}"));
-        }
+        self.unsupported.clear();
+        let s = self.settings.clone();
+        self.write(&s);
     }
 
-    /// Makes `name` the current profile and applies it.
+    /// What the wheel has now, or the defaults when it can't say.
+    fn wheel_settings(&self) -> Profile {
+        let mut p = defaults();
+        if let Some(c) = &self.control {
+            p.merge(&c.read_settings());
+        }
+        p
+    }
+
+    /// Makes `name` the current profile and applies it. Settings the
+    /// profile doesn't have stay as the wheel has them.
     fn load_profile(&mut self, name: &str) -> Result<(), String> {
         let p = self.store.load(name).map_err(|e| format!("{name}: {e}"))?;
-        let mut settings = defaults();
+        let mut settings = self.wheel_settings();
         settings.merge(&p);
         self.saved = settings.clone();
         self.settings = settings;
@@ -140,25 +292,23 @@ impl Inner {
     /// Opens `wheel`, streams its input and applies its last profile (or
     /// the current settings), so what the UI shows is what the wheel has.
     fn select(&mut self, app: &AppHandle, wheel: WheelInfo) {
+        let _ = app;
         self.deselect();
         self.error = None;
 
-        let emitter = app.clone();
-        match spawn_reader(&wheel, INPUT_INTERVAL, move |s| {
-            let _ = emitter.emit("input", s);
-        }) {
-            Ok(r) => self.reader = Some(r),
-            Err(e) => {
-                self.error = Some(format!("{}: {e}", wheel.devnode.display()));
-                return;
-            }
+        if let Err(e) = self.start_reader(&wheel) {
+            self.error = Some(e);
+            return;
         }
-        match Control::open(&wheel.devnode) {
+        match Control::for_wheel(&wheel) {
             Ok(c) => self.control = Some(c),
             Err(e) => self.error = Some(format!("{}: {e}", wheel.devnode.display())),
         }
         let last = self.prefs.last_profile.get(&wheel.id.to_string()).cloned();
         self.selected = Some(wheel);
+        self.settings = self.wheel_settings();
+        self.saved = self.settings.clone();
+        self.profile = None;
 
         match last.filter(|p| self.store.exists(p)) {
             Some(p) => {
@@ -292,6 +442,154 @@ fn set_center_wheel(app: AppHandle, state: Cmd, value: bool) -> Result<Status, S
         }
         Ok(())
     })
+}
+
+/// Changes one setting by its profile key (`range`, `mode`,
+/// `spring_level`, `range_overlay`, ...) and applies it.
+#[tauri::command]
+fn set_setting(
+    app: AppHandle,
+    state: Cmd,
+    key: String,
+    value: serde_json::Value,
+) -> Result<Status, String> {
+    with(&app, state, |inner| {
+        let mut p = Profile::default();
+        let bad = || format!("{key}: valor inválido");
+        let int = |max: u64| value.as_u64().filter(|v| *v <= max).ok_or_else(bad);
+        match key.as_str() {
+            "mode" => p.mode = Some(value.as_str().ok_or_else(bad)?.to_owned()),
+            "range" => {
+                let max = inner.selected.as_ref().map_or(1080, |w| w.max_range) as u64;
+                p.range = Some(int(max)?.max(40) as u16)
+            }
+            "combine_pedals" => p.combine_pedals = Some(int(2)? as u8),
+            "ff_gain" => p.ff_gain = Some(int(100)? as u8),
+            "autocenter" => p.autocenter = Some(int(100)? as u8),
+            "spring_level" => p.spring_level = Some(int(100)? as u8),
+            "damper_level" => p.damper_level = Some(int(100)? as u8),
+            "friction_level" => p.friction_level = Some(int(100)? as u8),
+            "ffb_leds" => p.ffb_leds = Some(u8::from(value.as_bool().ok_or_else(bad)?)),
+            "ffb_overlay" => p.ffb_overlay = Some(value.as_bool().ok_or_else(bad)?),
+            "range_overlay" => {
+                let v = value
+                    .as_str()
+                    .filter(|v| ["never", "always", "auto"].contains(v));
+                p.range_overlay = Some(v.ok_or_else(bad)?.to_owned())
+            }
+            "use_buttons" => {
+                let on = value.as_bool().ok_or_else(bad)?;
+                p.use_buttons = Some(on);
+                if !on {
+                    inner.grab.store(false, Ordering::Relaxed);
+                    inner.buttons.grabbed = false;
+                }
+            }
+            "start_app_manually" => p.start_app_manually = Some(value.as_bool().ok_or_else(bad)?),
+            _ => return Err(format!("{key}: ajuste desconhecido")),
+        }
+        inner.settings.merge(&p);
+        inner.write(&p);
+        Ok(())
+    })
+}
+
+/// Starts (or, when one is running, cancels) the button setup: the user
+/// then presses the buttons on the wheel, one step at a time.
+#[tauri::command]
+fn button_setup(app: AppHandle, state: Cmd, start: bool) -> Result<Status, String> {
+    with(&app, state, |inner| {
+        if start {
+            inner.buttons.start_setup();
+        } else {
+            inner.buttons.cancel_setup();
+        }
+        Ok(())
+    })
+}
+
+/// Handles wheel button events: setup steps, grabbing, range changes.
+fn button_thread(app: AppHandle, rx: std::sync::mpsc::Receiver<(u16, bool)>) {
+    for (button, pressed) in rx {
+        let state = app.state::<AppState>();
+        let mut inner = state.0.lock().unwrap();
+        // The FFB test uses a button press as "go"; leave buttons alone then.
+        if inner.bench.is_some() {
+            continue;
+        }
+        let enabled = inner.settings.use_buttons == Some(true);
+        let actions = inner.buttons.handle(button, pressed, enabled);
+        if actions.is_empty() {
+            continue;
+        }
+        for a in actions {
+            match a {
+                Action::SetRange(_) | Action::AddRange(_) if inner.settings.range.is_some() => {
+                    let max = inner.selected.as_ref().map_or(900, |w| w.max_range);
+                    let cur = inner.settings.range.unwrap_or(900);
+                    let new = match a {
+                        Action::SetRange(r) => r.min(max),
+                        Action::AddRange(d) => buttons::add_range(cur, d, max),
+                        _ => cur,
+                    };
+                    let p = Profile {
+                        range: Some(new),
+                        ..Default::default()
+                    };
+                    inner.settings.range = Some(new);
+                    inner.write(&p);
+                }
+                Action::Grab(on) => {
+                    inner.grab.store(on, Ordering::Relaxed);
+                    inner.update_overlay();
+                }
+                Action::SetupDone(cfg) => {
+                    inner.prefs.buttons = cfg;
+                    if let Err(e) = inner.prefs.save() {
+                        inner.error = Some(format!("app.ini: {e}"));
+                    }
+                }
+                _ => {}
+            }
+        }
+        emit_status(&app, &inner);
+    }
+}
+
+/// Feeds the overlay's FFB meter from the driver's peak level, every 250 ms
+/// like the Python app.
+fn ffb_meter_thread(app: AppHandle) {
+    loop {
+        std::thread::sleep(Duration::from_millis(250));
+        let state = app.state::<AppState>();
+        let inner = state.0.lock().unwrap();
+        if inner.settings.ffb_overlay != Some(true) || !inner.overlay_wanted() {
+            continue;
+        }
+        let simulated = inner.selected.as_ref().is_some_and(|w| w.simulated);
+        if let (true, Some(dir)) = (simulated, inner.sysfs()) {
+            // No driver to measure force: turning the wheel stands in for
+            // it, clipping near full lock.
+            let off =
+                (inner.steering.load(Ordering::Relaxed) - 32768).unsigned_abs() as f64 / 32768.0;
+            let _ = std::fs::write(
+                dir.dir().join("peak_ffb_level"),
+                ((off * 45000.0) as i64).to_string(),
+            );
+        }
+        let Some(level) = inner.sysfs().and_then(|s| s.take_peak_ffb_level()) else {
+            continue;
+        };
+        let mut o = inner.overlay();
+        o.leds = Some(ffb_meter_leds(level));
+        let _ = app.emit_to("overlay", "overlay", o);
+    }
+}
+
+/// The overlay window asks for its state when it loads.
+#[tauri::command]
+fn get_overlay(state: Cmd) -> Overlay {
+    state.0.lock().unwrap().overlay()
 }
 
 #[tauri::command]
@@ -503,28 +801,50 @@ fn bench_export(state: Cmd, path: PathBuf) -> Result<(), String> {
 pub fn run() {
     tauri::Builder::default()
         .plugin(tauri_plugin_dialog::init())
-        .manage(AppState(Mutex::new(Inner {
-            wheels: Vec::new(),
-            selected: None,
-            reader: None,
-            control: None,
-            store: Store::default(),
-            prefs: AppPrefs::load_default(),
-            profile: None,
-            saved: defaults(),
-            settings: defaults(),
-            unsupported: Vec::new(),
-            error: None,
-            bench: None,
-            bench_raw: None,
-            bench_report: None,
-        })))
         .setup(|app| {
+            let prefs = AppPrefs::load_default();
+            let (button_tx, button_rx) = channel();
+            app.manage(AppState(Mutex::new(Inner {
+                app: app.handle().clone(),
+                wheels: Vec::new(),
+                selected: None,
+                reader: None,
+                control: None,
+                store: Store::default(),
+                buttons: ButtonHandler::new(prefs.buttons.clone()),
+                prefs,
+                profile: None,
+                saved: defaults(),
+                settings: defaults(),
+                unsupported: Vec::new(),
+                error: None,
+                bench: None,
+                bench_raw: None,
+                bench_report: None,
+                grab: Arc::new(AtomicBool::new(false)),
+                button_tx,
+                overlay_visible: false,
+                steering: Arc::new(AtomicI32::new(32768)),
+            })));
             let handle = app.handle().clone();
             std::thread::Builder::new()
                 .name("oversteer-udev".into())
                 .spawn(move || watch_wheels(handle))?;
+            let handle = app.handle().clone();
+            std::thread::Builder::new()
+                .name("oversteer-buttons".into())
+                .spawn(move || button_thread(handle, button_rx))?;
+            let handle = app.handle().clone();
+            std::thread::Builder::new()
+                .name("oversteer-ffbmeter".into())
+                .spawn(move || ffb_meter_thread(handle))?;
             Ok(())
+        })
+        .on_window_event(|win, event| {
+            // The hidden overlay window would keep the app alive.
+            if win.label() == "main" && matches!(event, tauri::WindowEvent::Destroyed) {
+                win.app_handle().exit(0);
+            }
         })
         .invoke_handler(tauri::generate_handler![
             get_wheels,
@@ -545,7 +865,10 @@ pub fn run() {
             bench_cancel,
             bench_last,
             bench_import,
-            bench_export
+            bench_export,
+            set_setting,
+            button_setup,
+            get_overlay
         ])
         .run(tauri::generate_context!())
         .expect("error while running tauri application");

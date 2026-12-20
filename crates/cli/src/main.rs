@@ -74,6 +74,14 @@ struct Args {
     /// Print live input until Ctrl+C.
     #[arg(long)]
     monitor: bool,
+    /// Show the wheel's current settings and compatibility modes.
+    #[arg(long)]
+    show: bool,
+    /// Pretend the wheel has a Logitech driver (fake settings files), to
+    /// try range, modes and the other driver settings on any wheel. Same
+    /// as OVERSTEER_SIMULATE=1.
+    #[arg(long)]
+    simulate: bool,
 
     /// Analyze a test CSV (from this app or the Python one) and print the results.
     #[arg(long, value_name = "CSV")]
@@ -152,6 +160,10 @@ fn run(args: Args) -> Result<(), String> {
         }
         return Ok(());
     }
+    if args.simulate {
+        // Before any other thread starts.
+        std::env::set_var(oversteer_core::sysfs::SIMULATE_ENV, "1");
+    }
     if let Some(csv) = &args.analyze {
         let text = std::fs::read_to_string(csv).map_err(|e| format!("{}: {e}", csv.display()))?;
         let raw = bench::from_csv(&text).map_err(|e| format!("{}: {e}", csv.display()))?;
@@ -193,10 +205,39 @@ fn run(args: Args) -> Result<(), String> {
         }
         Err(e) => return Err(e),
     };
+    let mut wheel = wheel;
+    if let Some(dir) = &wheel.sysfs {
+        let bad = oversteer_core::Sysfs::new(dir).permission_problems();
+        if !bad.is_empty() {
+            eprintln!(
+                "oversteer: no permission to change {} on {}; install the udev rules from data/udev \
+                 (sudo cp data/udev/*.rules /etc/udev/rules.d/ && sudo udevadm control --reload && \
+                 sudo udevadm trigger), then reconnect the wheel",
+                bad.join(", "),
+                wheel.name
+            );
+        }
+    }
+    if args.show {
+        let ctl =
+            Control::for_wheel(&wheel).map_err(|e| format!("{}: {e}", wheel.devnode.display()))?;
+        show(&wheel, &ctl);
+        return Ok(());
+    }
     if settings != Profile::default() {
-        let mut ctl = Control::open(&wheel.devnode)
-            .map_err(|e| format!("{}: {e}", wheel.devnode.display()))?;
+        let mut ctl =
+            Control::for_wheel(&wheel).map_err(|e| format!("{}: {e}", wheel.devnode.display()))?;
         let report = apply(&settings, &mut ctl);
+        if report.reconnected {
+            if let Some(w) = ctl.wheel() {
+                eprintln!(
+                    "oversteer: wheel is now {} ({})",
+                    w.name,
+                    w.devnode.display()
+                );
+                wheel = w.clone();
+            }
+        }
         if !report.unsupported.is_empty() {
             eprintln!(
                 "oversteer: not supported by {}: {}",
@@ -228,6 +269,62 @@ fn run(args: Args) -> Result<(), String> {
         }
     }
     Ok(())
+}
+
+fn show(wheel: &WheelInfo, ctl: &Control) {
+    let p = ctl.read_settings();
+    println!("{} ({}, {})", wheel.name, wheel.id, wheel.devnode.display());
+    if let Some(dir) = &wheel.sysfs {
+        let sim = if wheel.simulated { " (simulated)" } else { "" };
+        println!("  sysfs           {}{sim}", dir.display());
+    }
+    let opt = |v: Option<String>| v.unwrap_or_else(|| "—".into());
+    println!("  mode            {}", opt(p.mode.clone()));
+    println!(
+        "  range           {}",
+        opt(p.range.map(|v| format!("{v}°")))
+    );
+    println!(
+        "  combine pedals  {}",
+        opt(p.combine_pedals.map(|v| v.to_string()))
+    );
+    println!(
+        "  ff gain         {}",
+        opt(p.ff_gain.map(|v| format!("{v} %")))
+    );
+    println!(
+        "  autocenter      {}",
+        opt(p.autocenter.map(|v| format!("{v} %")))
+    );
+    println!(
+        "  spring level    {}",
+        opt(p.spring_level.map(|v| format!("{v} %")))
+    );
+    println!(
+        "  damper level    {}",
+        opt(p.damper_level.map(|v| format!("{v} %")))
+    );
+    println!(
+        "  friction level  {}",
+        opt(p.friction_level.map(|v| format!("{v} %")))
+    );
+    println!(
+        "  ffb leds        {}",
+        opt(p
+            .ffb_leds
+            .map(|v| if v != 0 { "on".into() } else { "off".into() }))
+    );
+    if let Some(modes) = ctl.sysfs().and_then(|s| s.modes()) {
+        println!("  modes:");
+        for m in modes {
+            println!(
+                "    {}{:8} {}",
+                if m.selected { "*" } else { " " },
+                m.id,
+                m.name
+            );
+        }
+    }
 }
 
 /// Runs the game (or any command): a single argument goes through the

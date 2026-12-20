@@ -98,6 +98,13 @@ oversteer-rs/                    (workspace Cargo)
 - Botões do volante para mudar o range.
 - Exige testar com volantes que você não tem. Dá para deixar para depois ou pedir ajuda da comunidade.
 
+**Fase 3 feita sem hardware:** backend sysfs (`core::sysfs`), troca de modo que
+reencontra o volante pela porta USB, sobreposição de ângulo e medidor de FFB numa
+janela própria, e ângulo pelos botões do volante (`core::buttons`, formato do
+`config.ini` do Python). Nada disso foi testado em volantes Logitech, Thrustmaster
+ou Fanatec; o modo `OVERSTEER_SIMULATE=1` imita o driver com arquivos falsos para
+testar no SideWinder.
+
 ### Fase 4: testes de desempenho e modo companheiro (3 a 5 dias)
 - Portar a matemática de `signal.py` e dos `*_chart.py` sem numpy (são só derivadas, médias móveis e buscas de zero).
 - Gráficos no frontend com uPlot ou Chart.js.

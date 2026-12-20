@@ -19,6 +19,7 @@ use serde::Serialize;
 use crate::ids::UsbId;
 use crate::manager::WheelInfo;
 use crate::normalize::{self, abs, AbsRange};
+use crate::sysfs::{Sysfs, SysfsCaps};
 
 /// Normalized live input, in Oversteer's conventions.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize)]
@@ -157,7 +158,21 @@ impl Drop for Reader {
 pub fn spawn_reader(
     wheel: &WheelInfo,
     min_interval: Duration,
+    on_state: impl FnMut(&InputState) + Send + 'static,
+) -> io::Result<Reader> {
+    spawn_reader_with(wheel, min_interval, on_state, |_, _| {}, None)
+}
+
+/// Like `spawn_reader`, also reporting each button press and release to
+/// `on_button` (hat directions as 100..=103, presses only; see
+/// `buttons`), and grabbing the device while `grab` is set, so games stop
+/// seeing it.
+pub fn spawn_reader_with(
+    wheel: &WheelInfo,
+    min_interval: Duration,
     mut on_state: impl FnMut(&InputState) + Send + 'static,
+    mut on_button: impl FnMut(u16, bool) + Send + 'static,
+    grab: Option<Arc<AtomicBool>>,
 ) -> io::Result<Reader> {
     let mut dev = RawDevice::open(&wheel.devnode)?;
     let id = wheel.id;
@@ -172,7 +187,15 @@ pub fn spawn_reader(
         .spawn(move || {
             let mut dirty = false;
             let mut last_sent = Instant::now();
+            let mut grabbed = false;
             while !stop2.load(Ordering::Relaxed) {
+                let want = grab.as_ref().is_some_and(|g| g.load(Ordering::Relaxed));
+                if want != grabbed {
+                    let r = if want { dev.grab() } else { dev.ungrab() };
+                    if r.is_ok() {
+                        grabbed = want;
+                    }
+                }
                 match wait_readable(&dev, Duration::from_millis(50)) {
                     Ok(true) => {}
                     Ok(false) => {
@@ -194,11 +217,21 @@ pub fn spawn_reader(
                             let (c, v) = normalize::axis(id, ev.code(), ev.value(), |c| {
                                 rng.get(&c).copied()
                             });
-                            state.apply_axis(c, v)
+                            let changed = state.apply_axis(c, v);
+                            if changed && (c == abs::HAT0X || c == abs::HAT0Y) && v != 0 {
+                                let base = if c == abs::HAT0X { 100 } else { 102 };
+                                on_button(base + u16::from(v > 0), true);
+                            }
+                            changed
                         }
                         EventType::KEY => {
                             match normalize::button_index(normalize::key(id, ev.code())) {
-                                Some(i) => state.apply_button(i, ev.value() != 0),
+                                Some(i) => {
+                                    if ev.value() != 2 {
+                                        on_button(i as u16, ev.value() != 0);
+                                    }
+                                    state.apply_button(i, ev.value() != 0)
+                                }
                                 None => false,
                             }
                         }
@@ -218,33 +251,134 @@ pub fn spawn_reader(
     })
 }
 
-/// Force feedback controls the device offers.
+/// Settings the device offers.
 #[derive(Debug, Clone, Copy, Serialize)]
 pub struct FfCaps {
+    /// Through the driver's sysfs file or evdev.
     pub gain: bool,
     pub autocenter: bool,
+    /// Everything the driver's sysfs directory has.
+    pub sysfs: SysfsCaps,
 }
 
-/// Control handle for settings that go through evdev.
+/// Control handle for wheel settings: evdev for gain and autocenter, and
+/// the driver's sysfs files when there are any (which win, as in the
+/// Python app).
 pub struct Control {
     dev: RawDevice,
     caps: FfCaps,
+    sysfs: Option<Sysfs>,
+    wheel: Option<WheelInfo>,
 }
 
 impl Control {
+    /// Opens just the event device (no sysfs settings).
     pub fn open(devnode: &Path) -> io::Result<Self> {
-        let dev = RawDevice::open(devnode)?;
+        Self::build(RawDevice::open(devnode)?, None, None)
+    }
+
+    /// Opens a wheel with its sysfs settings.
+    pub fn for_wheel(wheel: &WheelInfo) -> io::Result<Self> {
+        let sysfs = wheel.sysfs.as_ref().map(Sysfs::new);
+        Self::build(RawDevice::open(&wheel.devnode)?, sysfs, Some(wheel.clone()))
+    }
+
+    fn build(dev: RawDevice, sysfs: Option<Sysfs>, wheel: Option<WheelInfo>) -> io::Result<Self> {
         let ff = dev.supported_ff();
         let has = |c: FFEffectCode| ff.is_some_and(|s| s.contains(c));
+        let sc = sysfs.as_ref().map(Sysfs::caps).unwrap_or_default();
         let caps = FfCaps {
-            gain: has(FFEffectCode::FF_GAIN),
-            autocenter: has(FFEffectCode::FF_AUTOCENTER),
+            gain: sc.gain || has(FFEffectCode::FF_GAIN),
+            autocenter: sc.autocenter || has(FFEffectCode::FF_AUTOCENTER),
+            sysfs: sc,
         };
-        Ok(Self { dev, caps })
+        Ok(Self {
+            dev,
+            caps,
+            sysfs,
+            wheel,
+        })
     }
 
     pub fn caps(&self) -> FfCaps {
         self.caps
+    }
+
+    pub fn sysfs(&self) -> Option<&Sysfs> {
+        self.sysfs.as_ref()
+    }
+
+    /// The wheel this handle was opened for (it changes after a mode switch).
+    pub fn wheel(&self) -> Option<&WheelInfo> {
+        self.wheel.as_ref()
+    }
+
+    /// The wheel's current settings, where it can tell (`read_device_settings`).
+    pub fn read_settings(&self) -> crate::profile::Profile {
+        let s = self.sysfs.as_ref();
+        let sc = self.caps.sysfs;
+        crate::profile::Profile {
+            mode: s.and_then(Sysfs::mode),
+            range: s.and_then(Sysfs::range),
+            combine_pedals: s.and_then(Sysfs::combine_pedals),
+            ff_gain: s.and_then(Sysfs::gain).or(self.caps.gain.then_some(100)),
+            autocenter: s
+                .and_then(Sysfs::autocenter)
+                .or(self.caps.autocenter.then_some(0)),
+            spring_level: s.and_then(|s| s.level("spring_level")),
+            damper_level: s.and_then(|s| s.level("damper_level")),
+            friction_level: s.and_then(|s| s.level("friction_level")),
+            ffb_leds: s.and_then(Sysfs::ffb_leds).map(u8::from),
+            ffb_overlay: sc.peak_ffb_level.then_some(false),
+            range_overlay: sc.peak_ffb_level.then(|| "never".to_owned()),
+            use_buttons: sc.range.then_some(false),
+            center_wheel: Some(false),
+            start_app_manually: Some(false),
+        }
+    }
+
+    /// Switches the compatibility mode and waits (up to 10 s, like the
+    /// Python app) for the wheel to come back on the same USB port, then
+    /// reopens it. Returns the wheel as it is now.
+    pub fn set_mode(&mut self, id: &str) -> io::Result<WheelInfo> {
+        let sysfs = self
+            .sysfs
+            .as_ref()
+            .ok_or_else(|| io::Error::new(io::ErrorKind::Unsupported, "no compatibility modes"))?;
+        let old = self
+            .wheel
+            .clone()
+            .ok_or_else(|| io::Error::new(io::ErrorKind::Unsupported, "no compatibility modes"))?;
+        if sysfs.mode().as_deref() == Some(id) {
+            return Ok(old);
+        }
+        if old.simulated {
+            crate::sysfs::simulate_mode_switch(sysfs.dir(), id)?;
+            return Ok(old);
+        }
+        sysfs.set_mode(id)?;
+        // Give the old device time to go away first.
+        std::thread::sleep(Duration::from_millis(500));
+        for _ in 0..40 {
+            let found = crate::manager::list_wheels()?.into_iter().find(|w| {
+                w.devnode != old.devnode
+                    && (old.usb_port.is_none() || w.usb_port == old.usb_port)
+                    && w.sysfs
+                        .as_ref()
+                        .is_some_and(|d| d.join("alternate_modes").exists())
+            });
+            if let Some(w) = found {
+                // udev may not have fixed permissions yet.
+                std::thread::sleep(Duration::from_millis(500));
+                *self = Self::for_wheel(&w)?;
+                return Ok(w);
+            }
+            std::thread::sleep(Duration::from_millis(250));
+        }
+        Err(io::Error::new(
+            io::ErrorKind::TimedOut,
+            "the wheel didn't come back after changing mode",
+        ))
     }
 
     fn write(&mut self, code: FFEffectCode, percent: u8) -> io::Result<()> {
@@ -255,12 +389,18 @@ impl Control {
 
     /// Global force feedback gain, 0..=100 %.
     pub fn set_gain(&mut self, percent: u8) -> io::Result<()> {
-        self.write(FFEffectCode::FF_GAIN, percent)
+        match &self.sysfs {
+            Some(s) if self.caps.sysfs.gain => s.set_gain(percent),
+            _ => self.write(FFEffectCode::FF_GAIN, percent),
+        }
     }
 
     /// Autocenter spring strength, 0..=100 %.
     pub fn set_autocenter(&mut self, percent: u8) -> io::Result<()> {
-        self.write(FFEffectCode::FF_AUTOCENTER, percent)
+        match &self.sysfs {
+            Some(s) if self.caps.sysfs.autocenter => s.set_autocenter(percent),
+            _ => self.write(FFEffectCode::FF_AUTOCENTER, percent),
+        }
     }
 
     /// Pulls the wheel to the center: full autocenter for a second, then

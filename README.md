@@ -13,6 +13,11 @@
 > Companion mode, e.g. in Steam launch options: `oversteer -p MyProfile -- %command%`.
 > Force feedback tests: `oversteer --bench --export run.csv`, or the "Testes de FFB"
 > tab in the app; `oversteer --analyze run.csv` also reads the Python app's CSVs.
+>
+> Logitech/Thrustmaster/Fanatec driver settings (range, modes, pedals, spring/damper/
+> friction, FFB LEDs, FFB meter and range overlays, range from the wheel's buttons)
+> are ported but untested on those wheels. To try them on any wheel, simulate the
+> driver: `oversteer --simulate --show`, or `OVERSTEER_SIMULATE=1 pnpm tauri dev`.
 
 
 <p align="center">

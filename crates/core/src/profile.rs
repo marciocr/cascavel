@@ -298,12 +298,14 @@ fn ensure_dir(dir: &Path) -> io::Result<()> {
 }
 
 /// The Rust app's own preferences (`<config>/app.ini`): which profile
-/// each wheel model used last, so it can be applied on connect.
+/// each wheel model used last, so it can be applied on connect, and the
+/// wheel buttons that change the range.
 #[derive(Debug, Clone, Default)]
 pub struct AppPrefs {
     path: PathBuf,
     /// usb id (`vvvv:pppp`) -> profile name
     pub last_profile: BTreeMap<String, String>,
+    pub buttons: crate::buttons::ButtonConfig,
 }
 
 impl AppPrefs {
@@ -316,7 +318,35 @@ impl AppPrefs {
             .map(|t| parse_ini(&t))
             .unwrap_or_default();
         let last_profile = sections.get("last_profile").cloned().unwrap_or_default();
-        Self { path, last_profile }
+        // Buttons from app.ini, else from the Python app's config.ini.
+        let python = path
+            .parent()
+            .and_then(|d| fs::read_to_string(d.join("config.ini")).ok())
+            .map(|t| parse_ini(&t))
+            .and_then(|s| s.get("DEFAULT").cloned());
+        let buttons = sections
+            .get("buttons")
+            .map(|b| (b.get("toggle").cloned(), b.get("config").cloned()))
+            .or_else(|| {
+                python.map(|d| {
+                    (
+                        d.get("button_toggle").cloned(),
+                        d.get("button_config").cloned(),
+                    )
+                })
+            })
+            .map(|(t, c)| {
+                crate::buttons::ButtonConfig::from_python(
+                    &t.unwrap_or_default(),
+                    &c.unwrap_or_default(),
+                )
+            })
+            .unwrap_or_default();
+        Self {
+            path,
+            last_profile,
+            buttons,
+        }
     }
 
     pub fn save(&self) -> io::Result<()> {
@@ -326,6 +356,13 @@ impl AppPrefs {
         let mut sections = BTreeMap::new();
         if !self.last_profile.is_empty() {
             sections.insert("last_profile".to_owned(), self.last_profile.clone());
+        }
+        if self.buttons.is_set() {
+            let (toggle, config) = self.buttons.to_python();
+            sections.insert(
+                "buttons".to_owned(),
+                BTreeMap::from([("toggle".to_owned(), toggle), ("config".to_owned(), config)]),
+            );
         }
         fs::write(&self.path, write_ini(&sections))
     }
