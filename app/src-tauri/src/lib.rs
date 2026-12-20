@@ -2,28 +2,47 @@
 //!
 //! Events:
 //! - `wheels`: `WheelInfo[]` whenever the connected wheels change
-//! - `status`: `Status` whenever the selection or settings change
+//! - `status`: `Status` whenever the selection, settings or profiles change
 //! - `input`:  `InputState` live, at most ~60 per second
 
 use std::path::PathBuf;
 use std::sync::Mutex;
 use std::time::Duration;
 
-use oversteer_core::{list_wheels, spawn_reader, Control, FfCaps, Reader, WheelInfo};
+use oversteer_core::{
+    apply, list_wheels, spawn_reader, AppPrefs, Control, FfCaps, Profile, Reader, Store, WheelInfo,
+};
 use serde::Serialize;
 use tauri::{AppHandle, Emitter, Manager, State};
 
 const INPUT_INTERVAL: Duration = Duration::from_millis(16);
 const SCAN_INTERVAL: Duration = Duration::from_secs(1);
 
-#[derive(Default)]
+/// Settings a wheel gets when no profile says otherwise.
+fn defaults() -> Profile {
+    Profile {
+        ff_gain: Some(100),
+        autocenter: Some(0),
+        center_wheel: Some(false),
+        ..Default::default()
+    }
+}
+
 struct Inner {
     wheels: Vec<WheelInfo>,
     selected: Option<WheelInfo>,
     reader: Option<Reader>,
     control: Option<Control>,
-    gain: u8,
-    autocenter: u8,
+    store: Store,
+    prefs: AppPrefs,
+    /// Loaded profile name, if any.
+    profile: Option<String>,
+    /// What the loaded profile holds, to tell unsaved changes apart.
+    saved: Profile,
+    /// Current settings.
+    settings: Profile,
+    /// Settings the last applied profile had that this wheel can't change.
+    unsupported: Vec<&'static str>,
     error: Option<String>,
 }
 
@@ -35,7 +54,16 @@ struct Status {
     caps: Option<FfCaps>,
     gain: u8,
     autocenter: u8,
+    center_wheel: bool,
+    profiles: Vec<String>,
+    profile: Option<String>,
+    dirty: bool,
+    unsupported: Vec<&'static str>,
     error: Option<String>,
+}
+
+fn err(e: impl std::fmt::Display) -> String {
+    e.to_string()
 }
 
 impl Inner {
@@ -43,8 +71,13 @@ impl Inner {
         Status {
             selected: self.selected.clone(),
             caps: self.control.as_ref().map(Control::caps),
-            gain: self.gain,
-            autocenter: self.autocenter,
+            gain: self.settings.ff_gain.unwrap_or(100),
+            autocenter: self.settings.autocenter.unwrap_or(0),
+            center_wheel: self.settings.center_wheel.unwrap_or(false),
+            profiles: self.store.list().unwrap_or_default(),
+            profile: self.profile.clone(),
+            dirty: self.profile.is_some() && self.settings != self.saved,
+            unsupported: self.unsupported.clone(),
             error: self.error.clone(),
         }
     }
@@ -55,8 +88,47 @@ impl Inner {
         self.selected = None;
     }
 
-    /// Opens `wheel`, starts streaming its input and applies the current
-    /// FF settings, so what the UI shows is what the wheel has.
+    /// Writes the current settings to the wheel.
+    fn flush(&mut self) {
+        let Some(ctl) = self.control.as_mut() else {
+            return;
+        };
+        let report = apply(&self.settings, ctl);
+        self.unsupported = report.unsupported;
+        if let Some((key, e)) = report.failed.first() {
+            self.error = Some(format!("{key}: {e}"));
+        }
+    }
+
+    /// Makes `name` the current profile and applies it.
+    fn load_profile(&mut self, name: &str) -> Result<(), String> {
+        let p = self.store.load(name).map_err(|e| format!("{name}: {e}"))?;
+        let mut settings = defaults();
+        settings.merge(&p);
+        self.saved = settings.clone();
+        self.settings = settings;
+        self.profile = Some(name.to_owned());
+        self.remember_profile();
+        self.flush();
+        Ok(())
+    }
+
+    /// Remembers the profile for the selected wheel model, so it comes back
+    /// on the next connect.
+    fn remember_profile(&mut self) {
+        let Some(w) = &self.selected else { return };
+        let key = w.id.to_string();
+        match &self.profile {
+            Some(p) => self.prefs.last_profile.insert(key, p.clone()),
+            None => self.prefs.last_profile.remove(&key),
+        };
+        if let Err(e) = self.prefs.save() {
+            self.error = Some(format!("app.ini: {e}"));
+        }
+    }
+
+    /// Opens `wheel`, streams its input and applies its last profile (or
+    /// the current settings), so what the UI shows is what the wheel has.
     fn select(&mut self, app: &AppHandle, wheel: WheelInfo) {
         self.deselect();
         self.error = None;
@@ -72,33 +144,31 @@ impl Inner {
             }
         }
         match Control::open(&wheel.devnode) {
-            Ok(mut c) => {
-                let caps = c.caps();
-                let mut fail = |what: &str, r: std::io::Result<()>| {
-                    if let Err(e) = r {
-                        self.error = Some(format!("{what}: {e}"));
-                    }
-                };
-                if caps.gain {
-                    fail("FF gain", c.set_gain(self.gain));
-                }
-                if caps.autocenter {
-                    fail("autocenter", c.set_autocenter(self.autocenter));
-                }
-                self.control = Some(c);
-            }
+            Ok(c) => self.control = Some(c),
             Err(e) => self.error = Some(format!("{}: {e}", wheel.devnode.display())),
         }
+        let last = self.prefs.last_profile.get(&wheel.id.to_string()).cloned();
         self.selected = Some(wheel);
+
+        match last.filter(|p| self.store.exists(p)) {
+            Some(p) => {
+                if let Err(e) = self.load_profile(&p) {
+                    self.error = Some(e);
+                }
+            }
+            None => self.flush(),
+        }
     }
 }
 
-fn emit_status(app: &AppHandle, inner: &Inner) {
-    let _ = app.emit("status", inner.status());
+fn emit_status(app: &AppHandle, inner: &Inner) -> Status {
+    let s = inner.status();
+    let _ = app.emit("status", &s);
+    s
 }
 
-/// Polls udev for wheels coming and going, like the Python app's input
-/// thread, and keeps a wheel selected while one is connected.
+/// Polls udev for wheels coming and going, and keeps a wheel selected
+/// while one is connected.
 fn watch_wheels(app: AppHandle) {
     loop {
         let found = list_wheels().unwrap_or_default();
@@ -133,63 +203,187 @@ fn watch_wheels(app: AppHandle) {
     }
 }
 
+type Cmd<'a> = State<'a, AppState>;
+
+/// Runs `f` on the state, then emits and returns the new status.
+fn with<T>(
+    app: &AppHandle,
+    state: Cmd,
+    f: impl FnOnce(&mut Inner) -> Result<T, String>,
+) -> Result<Status, String> {
+    let mut inner = state.0.lock().unwrap();
+    inner.error = None;
+    let r = f(&mut inner);
+    let s = emit_status(app, &inner);
+    r.map(|_| s)
+}
+
 #[tauri::command]
-fn get_wheels(state: State<AppState>) -> Vec<WheelInfo> {
+fn get_wheels(state: Cmd) -> Vec<WheelInfo> {
     state.0.lock().unwrap().wheels.clone()
 }
 
 #[tauri::command]
-fn get_status(state: State<AppState>) -> Status {
+fn get_status(state: Cmd) -> Status {
     state.0.lock().unwrap().status()
 }
 
 #[tauri::command]
-fn select_wheel(
+fn select_wheel(app: AppHandle, state: Cmd, devnode: PathBuf) -> Result<Status, String> {
+    with(&app, state, |inner| {
+        let wheel = inner
+            .wheels
+            .iter()
+            .find(|w| w.devnode == devnode)
+            .cloned()
+            .ok_or_else(|| format!("{} is not connected", devnode.display()))?;
+        inner.select(&app, wheel);
+        Ok(())
+    })
+}
+
+fn control(inner: &mut Inner) -> Result<&mut Control, String> {
+    inner
+        .control
+        .as_mut()
+        .ok_or_else(|| "no wheel selected".to_owned())
+}
+
+#[tauri::command]
+fn set_ff_gain(app: AppHandle, state: Cmd, value: u8) -> Result<Status, String> {
+    with(&app, state, |inner| {
+        let v = value.min(100);
+        inner.settings.ff_gain = Some(v);
+        control(inner)?.set_gain(v).map_err(err)
+    })
+}
+
+#[tauri::command]
+fn set_autocenter(app: AppHandle, state: Cmd, value: u8) -> Result<Status, String> {
+    with(&app, state, |inner| {
+        let v = value.min(100);
+        inner.settings.autocenter = Some(v);
+        control(inner)?.set_autocenter(v).map_err(err)
+    })
+}
+
+/// "Center wheel" is saved in profiles; turning it on also centers now,
+/// like the Python app.
+#[tauri::command]
+fn set_center_wheel(app: AppHandle, state: Cmd, value: bool) -> Result<Status, String> {
+    with(&app, state, |inner| {
+        let was = inner.settings.center_wheel.unwrap_or(false);
+        inner.settings.center_wheel = Some(value);
+        if value && !was {
+            let autocenter = inner.settings.autocenter.unwrap_or(0);
+            let ctl = control(inner)?;
+            ctl.center_wheel().map_err(err)?;
+            ctl.set_autocenter(autocenter).map_err(err)?;
+        }
+        Ok(())
+    })
+}
+
+#[tauri::command]
+fn load_profile(app: AppHandle, state: Cmd, name: String) -> Result<Status, String> {
+    with(&app, state, |inner| inner.load_profile(&name))
+}
+
+/// Leaves the profile; the wheel keeps its current settings.
+#[tauri::command]
+fn clear_profile(app: AppHandle, state: Cmd) -> Result<Status, String> {
+    with(&app, state, |inner| {
+        inner.profile = None;
+        inner.unsupported.clear();
+        inner.remember_profile();
+        Ok(())
+    })
+}
+
+/// Saves the current settings as `name` (the current profile when
+/// `None`). A new name must not exist unless `overwrite`.
+#[tauri::command]
+fn save_profile(
     app: AppHandle,
-    state: State<AppState>,
-    devnode: PathBuf,
+    state: Cmd,
+    name: Option<String>,
+    overwrite: bool,
 ) -> Result<Status, String> {
-    let mut inner = state.0.lock().unwrap();
-    let wheel = inner
-        .wheels
-        .iter()
-        .find(|w| w.devnode == devnode)
-        .cloned()
-        .ok_or_else(|| format!("{} is not connected", devnode.display()))?;
-    inner.select(&app, wheel);
-    emit_status(&app, &inner);
-    Ok(inner.status())
+    with(&app, state, |inner| {
+        let name = name
+            .or_else(|| inner.profile.clone())
+            .ok_or("no profile name")?;
+        let is_current = inner.profile.as_deref() == Some(name.as_str());
+        if !is_current && !overwrite && inner.store.exists(&name) {
+            return Err(format!("o perfil \"{name}\" já existe"));
+        }
+        inner.store.save(&name, &inner.settings).map_err(err)?;
+        inner.saved = inner.settings.clone();
+        inner.profile = Some(name);
+        inner.remember_profile();
+        Ok(())
+    })
 }
 
 #[tauri::command]
-fn set_ff_gain(state: State<AppState>, value: u8) -> Result<(), String> {
-    let mut inner = state.0.lock().unwrap();
-    inner.gain = value.min(100);
-    let v = inner.gain;
-    match inner.control.as_mut() {
-        Some(c) => c.set_gain(v).map_err(|e| e.to_string()),
-        None => Err("no wheel selected".into()),
-    }
+fn rename_profile(app: AppHandle, state: Cmd, from: String, to: String) -> Result<Status, String> {
+    with(&app, state, |inner| {
+        inner.store.rename(&from, &to).map_err(err)?;
+        for p in inner.prefs.last_profile.values_mut() {
+            if *p == from {
+                *p = to.clone();
+            }
+        }
+        if inner.profile.as_deref() == Some(from.as_str()) {
+            inner.profile = Some(to);
+        }
+        inner.prefs.save().map_err(err)
+    })
 }
 
 #[tauri::command]
-fn set_autocenter(state: State<AppState>, value: u8) -> Result<(), String> {
-    let mut inner = state.0.lock().unwrap();
-    inner.autocenter = value.min(100);
-    let v = inner.autocenter;
-    match inner.control.as_mut() {
-        Some(c) => c.set_autocenter(v).map_err(|e| e.to_string()),
-        None => Err("no wheel selected".into()),
-    }
+fn delete_profile(app: AppHandle, state: Cmd, name: String) -> Result<Status, String> {
+    with(&app, state, |inner| {
+        inner.store.delete(&name).map_err(err)?;
+        inner.prefs.last_profile.retain(|_, p| *p != name);
+        if inner.profile.as_deref() == Some(name.as_str()) {
+            inner.profile = None;
+            inner.unsupported.clear();
+        }
+        inner.prefs.save().map_err(err)
+    })
+}
+
+#[tauri::command]
+fn import_profile(app: AppHandle, state: Cmd, path: PathBuf) -> Result<Status, String> {
+    with(&app, state, |inner| {
+        let name = inner.store.import(&path).map_err(err)?;
+        inner.load_profile(&name)
+    })
+}
+
+#[tauri::command]
+fn export_profile(state: Cmd, name: String, path: PathBuf) -> Result<(), String> {
+    let inner = state.0.lock().unwrap();
+    inner.store.export(&name, &path).map_err(err)
 }
 
 #[cfg_attr(mobile, tauri::mobile_entry_point)]
 pub fn run() {
     tauri::Builder::default()
+        .plugin(tauri_plugin_dialog::init())
         .manage(AppState(Mutex::new(Inner {
-            gain: 100,
-            autocenter: 0,
-            ..Default::default()
+            wheels: Vec::new(),
+            selected: None,
+            reader: None,
+            control: None,
+            store: Store::default(),
+            prefs: AppPrefs::load_default(),
+            profile: None,
+            saved: defaults(),
+            settings: defaults(),
+            unsupported: Vec::new(),
+            error: None,
         })))
         .setup(|app| {
             let handle = app.handle().clone();
@@ -203,7 +397,15 @@ pub fn run() {
             get_status,
             select_wheel,
             set_ff_gain,
-            set_autocenter
+            set_autocenter,
+            set_center_wheel,
+            load_profile,
+            clear_profile,
+            save_profile,
+            rename_profile,
+            delete_profile,
+            import_profile,
+            export_profile
         ])
         .run(tauri::generate_context!())
         .expect("error while running tauri application");

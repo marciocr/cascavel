@@ -262,4 +262,12 @@ impl Control {
     pub fn set_autocenter(&mut self, percent: u8) -> io::Result<()> {
         self.write(FFEffectCode::FF_AUTOCENTER, percent)
     }
+
+    /// Pulls the wheel to the center: full autocenter for a second, then
+    /// off (the caller restores its own autocenter level afterwards).
+    pub fn center_wheel(&mut self) -> io::Result<()> {
+        self.set_autocenter(100)?;
+        std::thread::sleep(Duration::from_secs(1));
+        self.set_autocenter(0)
+    }
 }

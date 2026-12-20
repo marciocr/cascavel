@@ -1,6 +1,7 @@
 <script lang="ts">
   import { invoke } from "@tauri-apps/api/core";
   import { listen } from "@tauri-apps/api/event";
+  import { ask, open, save } from "@tauri-apps/plugin-dialog";
   import { onMount } from "svelte";
 
   type Wheel = { devnode: string; id: string; name: string; model: string; max_range: number };
@@ -10,6 +11,11 @@
     caps: Caps | null;
     gain: number;
     autocenter: number;
+    center_wheel: boolean;
+    profiles: string[];
+    profile: string | null;
+    dirty: boolean;
+    unsupported: string[];
     error: string | null;
   };
   type Input = {
@@ -25,12 +31,31 @@
   const RELEASED: Input = {
     steering: 32768, throttle: 255, brake: 255, clutch: 255, hat_x: 0, hat_y: 0, buttons: 0,
   };
+  const TAURI = typeof window !== "undefined" && "__TAURI_INTERNALS__" in window;
+
+  // Names of profile settings, for the "not supported" note.
+  const SETTING_NAMES: Record<string, string> = {
+    mode: "modo de compatibilidade",
+    range: "ângulo de giro",
+    combine_pedals: "combinar pedais",
+    spring_level: "nível de mola",
+    damper_level: "nível de amortecimento",
+    friction_level: "nível de atrito",
+    ffb_leds: "LEDs de FFB",
+    center_wheel: "centralizar volante",
+    autocenter: "autocentragem",
+    ff_gain: "ganho",
+  };
 
   let wheels = $state<Wheel[]>([]);
   let status = $state<Status | null>(null);
   let input = $state<Input>({ ...RELEASED });
   let error = $state("");
   let seenButtons = $state(12);
+  let menuOpen = $state(false);
+  // Inline name editor: creating a profile or renaming the current one.
+  let naming = $state<null | "new" | "rename">(null);
+  let nameDraft = $state("");
 
   let selected = $derived(status?.selected ?? null);
   let maxRange = $derived(selected?.max_range ?? 900);
@@ -54,7 +79,11 @@
       model: "Microsoft SideWinder Force Feedback Wheel", max_range: 240,
     };
     wheels = [w];
-    status = { selected: w, caps: { gain: true, autocenter: true }, gain: 100, autocenter: 0, error: null };
+    status = {
+      selected: w, caps: { gain: true, autocenter: true }, gain: 100, autocenter: 0,
+      center_wheel: false, profiles: ["Assetto Corsa", "DiRT Rally 2.0", "WRC 8"],
+      profile: "WRC 8", dirty: false, unsupported: ["range"], error: null,
+    };
     const t0 = performance.now();
     const id = setInterval(() => {
       const t = (performance.now() - t0) / 1000;
@@ -73,7 +102,7 @@
   }
 
   onMount(() => {
-    if (!("__TAURI_INTERNALS__" in window)) return demo();
+    if (!TAURI) return demo();
     const offs = [
       listen<Wheel[]>("wheels", (e) => (wheels = e.payload)),
       listen<Status>("status", (e) => {
@@ -87,23 +116,101 @@
     return () => offs.forEach((p) => p.then((off) => off()));
   });
 
-  async function choose(devnode: string) {
-    if (!("__TAURI_INTERNALS__" in window)) return;
+  /** Calls a command that returns the new status; shows its error, if any. */
+  async function run(cmd: string, args: Record<string, unknown> = {}): Promise<boolean> {
+    if (!TAURI) return true;
     try {
-      status = await invoke<Status>("select_wheel", { devnode });
+      status = await invoke<Status>(cmd, args);
       error = "";
+      return true;
     } catch (e) {
       error = String(e);
+      return false;
     }
   }
 
-  async function setLevel(cmd: "set_ff_gain" | "set_autocenter", value: number) {
+  function choose(devnode: string) {
+    run("select_wheel", { devnode });
+  }
+
+  function setLevel(cmd: "set_ff_gain" | "set_autocenter", value: number) {
     if (!status) return;
     if (cmd === "set_ff_gain") status.gain = value;
     else status.autocenter = value;
-    if (!("__TAURI_INTERNALS__" in window)) return;
+    run(cmd, { value });
+  }
+
+  function setCenterWheel(value: boolean) {
+    if (status) status.center_wheel = value;
+    run("set_center_wheel", { value });
+  }
+
+  async function pickProfile(name: string) {
+    if (!status) return;
+    if (status.dirty && status.profile) {
+      const discard = await ask(`As alterações em "${status.profile}" não foram salvas. Trocar mesmo assim?`, {
+        title: "Oversteer", kind: "warning", okLabel: "Trocar", cancelLabel: "Cancelar",
+      });
+      if (!discard) {
+        status = { ...status };
+        return;
+      }
+    }
+    if (name === "") run("clear_profile");
+    else run("load_profile", { name });
+  }
+
+  function startNaming(kind: "new" | "rename") {
+    menuOpen = false;
+    naming = kind;
+    nameDraft = kind === "rename" ? (status?.profile ?? "") : "";
+  }
+
+  async function confirmName() {
+    const name = nameDraft.trim();
+    if (!name || !status) return;
+    if (naming === "rename" && status.profile) {
+      if (name !== status.profile && (await run("rename_profile", { from: status.profile, to: name }))) naming = null;
+      else if (name === status.profile) naming = null;
+      return;
+    }
+    let overwrite = false;
+    if (status.profiles.includes(name)) {
+      overwrite = await ask(`Já existe um perfil "${name}". Substituir?`, {
+        title: "Oversteer", kind: "warning", okLabel: "Substituir", cancelLabel: "Cancelar",
+      });
+      if (!overwrite) return;
+    }
+    if (await run("save_profile", { name, overwrite })) naming = null;
+  }
+
+  async function deleteProfile() {
+    menuOpen = false;
+    const name = status?.profile;
+    if (!name) return;
+    const yes = await ask(`Apagar o perfil "${name}"? Isso não pode ser desfeito.`, {
+      title: "Oversteer", kind: "warning", okLabel: "Apagar", cancelLabel: "Cancelar",
+    });
+    if (yes) run("delete_profile", { name });
+  }
+
+  async function importProfile() {
+    menuOpen = false;
+    const path = await open({ filters: [{ name: "Perfil do Oversteer", extensions: ["ini"] }] });
+    if (typeof path === "string") run("import_profile", { path });
+  }
+
+  async function exportProfile() {
+    menuOpen = false;
+    const name = status?.profile;
+    if (!name) return;
+    const path = await save({
+      defaultPath: `${name}.ini`,
+      filters: [{ name: "Perfil do Oversteer", extensions: ["ini"] }],
+    });
+    if (!path) return;
     try {
-      await invoke(cmd, { value });
+      await invoke("export_profile", { name, path });
       error = "";
     } catch (e) {
       error = String(e);
@@ -142,6 +249,66 @@
 
   {#if error || status?.error}
     <div class="banner">{error || status?.error}</div>
+  {/if}
+
+  {#if selected && status}
+    <div class="profilebar">
+      <span class="pb-label">Perfil</span>
+      {#if naming}
+        <form class="naming" onsubmit={(e) => { e.preventDefault(); confirmName(); }}>
+          <!-- svelte-ignore a11y_autofocus -->
+          <input
+            class="name-input"
+            bind:value={nameDraft}
+            placeholder={naming === "new" ? "Nome do novo perfil" : "Novo nome"}
+            autofocus
+            onkeydown={(e) => e.key === "Escape" && (naming = null)}
+          />
+          <button type="submit" class="primary" disabled={!nameDraft.trim()}>
+            {naming === "new" ? "Criar" : "Renomear"}
+          </button>
+          <button type="button" class="ghost" onclick={() => (naming = null)}>Cancelar</button>
+        </form>
+      {:else}
+        <select
+          value={status.profile ?? ""}
+          onchange={(e) => pickProfile((e.currentTarget as HTMLSelectElement).value)}
+        >
+          <option value="">— Sem perfil —</option>
+          {#each status.profiles as p (p)}
+            <option value={p}>{p}</option>
+          {/each}
+        </select>
+        {#if status.profile}
+          <button class="primary" disabled={!status.dirty} onclick={() => run("save_profile", { name: null, overwrite: false })}>
+            {status.dirty ? "Salvar alterações" : "Salvo"}
+          </button>
+        {:else}
+          <button class="primary" onclick={() => startNaming("new")}>Salvar como perfil</button>
+        {/if}
+        <div class="menu-wrap">
+          <button class="ghost icon" aria-label="Mais ações" onclick={() => (menuOpen = !menuOpen)}>⋯</button>
+          {#if menuOpen}
+            <!-- svelte-ignore a11y_click_events_have_key_events, a11y_no_static_element_interactions -->
+            <div class="menu-backdrop" onclick={() => (menuOpen = false)}></div>
+            <div class="menu" role="menu">
+              <button role="menuitem" onclick={() => startNaming("new")}>Novo perfil…</button>
+              <button role="menuitem" disabled={!status.profile} onclick={() => startNaming("rename")}>Renomear…</button>
+              <button role="menuitem" onclick={importProfile}>Importar…</button>
+              <button role="menuitem" disabled={!status.profile} onclick={exportProfile}>Exportar…</button>
+              <hr />
+              <button role="menuitem" class="danger" disabled={!status.profile} onclick={deleteProfile}>Apagar</button>
+            </div>
+          {/if}
+        </div>
+      {/if}
+    </div>
+    {#if status.unsupported.length > 0}
+      <div class="note">
+        Este perfil tem ajustes que este volante não suporta e foram ignorados:
+        {status.unsupported.map((k) => SETTING_NAMES[k] ?? k).join(", ")}.
+      </div>
+    {/if}
   {/if}
 
   {#if !selected}
@@ -240,6 +407,18 @@
               oninput={(e) => setLevel("set_autocenter", +(e.currentTarget as HTMLInputElement).value)}
             />
             <p class="hint">Mola que puxa o volante para o centro. Muitos jogos preferem 0%.</p>
+          </label>
+          <label class="toggle" class:disabled={!status.caps.autocenter}>
+            <div>
+              <span>Centralizar ao aplicar</span>
+              <p class="hint">Puxa o volante para o centro ao conectar ou carregar o perfil.</p>
+            </div>
+            <input
+              type="checkbox"
+              checked={status.center_wheel}
+              disabled={!status.caps.autocenter}
+              onchange={(e) => setCenterWheel((e.currentTarget as HTMLInputElement).checked)}
+            />
           </label>
         {:else}
           <p class="muted">Este volante não oferece ajustes de force feedback.</p>
@@ -355,4 +534,51 @@
   .info { border-top: 1px solid var(--line); padding-top: 14px; display: grid; gap: 8px; font-size: 12px; }
   .info div { display: flex; justify-content: space-between; gap: 12px; }
   .mono { font-family: ui-monospace, monospace; }
+  .profilebar {
+    display: flex; align-items: center; gap: 10px; padding: 12px 22px;
+    border-bottom: 1px solid var(--line); background: #11141a;
+  }
+  .pb-label { font-size: 12px; color: var(--muted); text-transform: uppercase; letter-spacing: 0.06em; }
+  .profilebar select { min-width: 220px; }
+  .naming { display: flex; gap: 8px; align-items: center; }
+  .name-input {
+    background: var(--card); color: var(--text); border: 1px solid var(--accent);
+    border-radius: 8px; padding: 7px 10px; font: inherit; font-size: 13px; outline: none; min-width: 220px;
+  }
+  button {
+    font: inherit; font-size: 13px; border-radius: 8px; padding: 7px 12px; cursor: pointer;
+    border: 1px solid var(--line); background: var(--card); color: var(--text);
+  }
+  button:disabled { opacity: 0.5; cursor: default; }
+  button.primary { background: var(--accent); border-color: var(--accent); color: #fff; font-weight: 600; }
+  button.primary:disabled { background: #1c2029; border-color: var(--line); color: var(--muted); opacity: 1; }
+  button.ghost { background: transparent; }
+  button.icon { padding: 5px 10px; font-size: 16px; line-height: 1; }
+  .menu-wrap { position: relative; }
+  .menu-backdrop { position: fixed; inset: 0; z-index: 9; }
+  .menu {
+    position: absolute; top: calc(100% + 6px); left: 0; z-index: 10; min-width: 180px;
+    background: #1a1e27; border: 1px solid var(--line); border-radius: 10px; padding: 6px;
+    display: grid; box-shadow: 0 12px 32px rgba(0, 0, 0, 0.45);
+  }
+  .menu button { text-align: left; border: 0; background: transparent; padding: 8px 10px; }
+  .menu button:not(:disabled):hover { background: #252b37; }
+  .menu .danger { color: #ff8a8a; }
+  .menu hr { border: 0; border-top: 1px solid var(--line); margin: 4px 2px; }
+  .note {
+    margin: 12px 22px 0; padding: 9px 14px; border-radius: 10px; font-size: 12px;
+    background: #2a2414; border: 1px solid #4a3d1c; color: #f3d38a;
+  }
+  .toggle { display: flex; justify-content: space-between; align-items: center; gap: 16px; margin-bottom: 20px; font-size: 13px; }
+  .toggle.disabled { opacity: 0.45; }
+  .toggle input {
+    appearance: none; -webkit-appearance: none; flex: none; width: 38px; height: 22px; border-radius: 999px;
+    background: #262b37; position: relative; cursor: pointer; transition: background 120ms;
+  }
+  .toggle input::after {
+    content: ""; position: absolute; top: 3px; left: 3px; width: 16px; height: 16px; border-radius: 50%;
+    background: #fff; transition: transform 120ms;
+  }
+  .toggle input:checked { background: var(--accent); }
+  .toggle input:checked::after { transform: translateX(16px); }
 </style>
