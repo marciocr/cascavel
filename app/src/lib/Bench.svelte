@@ -1,6 +1,6 @@
 <script lang="ts">
-  // FFB performance tests: the three tests from the Python app, their
-  // results and charts, CSV import/export.
+  // FFB performance tests: Cockpit Motorsport presentation with hero KPIs,
+  // interactive charts, and wheel animation while automated tests run.
   import { invoke } from "@tauri-apps/api/core";
   import { listen } from "@tauri-apps/api/event";
   import { open, save } from "@tauri-apps/plugin-dialog";
@@ -120,23 +120,30 @@
   }
 
   const n0 = (v: number | null) => (v === null ? "—" : v.toFixed(0));
-  let cards = $derived(
+
+  let heroCards = $derived(
     report
       ? [
           ["Latência", n0(report.metrics.latency_ms), "ms", "Tempo até o volante começar a se mexer"],
-          ["Velocidade máx.", n0(report.metrics.max_velocity_rpm), "RPM", ""],
+          ["Força mínima sentida", report.metrics.minimum_level_percent.toFixed(1), "%", "Limite inferior percebido (Teste 1)"],
+          ["Velocidade máxima", n0(report.metrics.max_velocity_rpm), "RPM", "Pico de rotação sem carga"],
+        ]
+      : [],
+  );
+
+  let techCards = $derived(
+    report
+      ? [
           ["Aceleração média", n0(report.metrics.mean_accel), "RPM/s", ""],
           ["Desaceleração média", n0(report.metrics.mean_decel), "RPM/s", ""],
           ["Aceleração máx.", n0(report.metrics.max_accel), "RPM/s", `em ${n0(report.metrics.time_to_max_accel_ms)} ms`],
           ["Desaceleração máx.", n0(report.metrics.max_decel), "RPM/s", `em ${n0(report.metrics.time_to_max_decel_ms)} ms`],
           ["Desaceleração residual", n0(report.metrics.residual_decel), "RPM/s", "Freio ao soltar a força"],
           ["Relação sinal/ruído", n0(report.metrics.estimated_snr_db), "dB", "Maior = leitura mais limpa"],
-          ["Força mínima sentida", report.metrics.minimum_level_percent.toFixed(1), "%", "Teste 1"],
         ]
       : [],
   );
 
-  // Simulated results for working on the UI in a plain browser.
   function demoReport(): Report {
     const T = (n: number, dt: number, f: (t: number) => number): Pt[] =>
       Array.from({ length: n }, (_, i) => [i * dt, f(i * dt)]);
@@ -163,7 +170,16 @@
     };
   }
 
-  const C = { input: "#4f8cff", out: "#c084fc", raw: "#f5b54466", smooth: "#f5b544", vraw: "#3ecf8e55", v: "#3ecf8e", araw: "#ff5d5d55", a: "#ff5d5d" };
+  const C = {
+    input: "#38bdf8",
+    out: "#c084fc",
+    raw: "#fbbf2455",
+    smooth: "#fbbf24",
+    vraw: "#34d39955",
+    v: "#34d399",
+    araw: "#f8717155",
+    a: "#f87171",
+  };
 </script>
 
 <div class="bench">
@@ -175,7 +191,9 @@
     <section class="card run">
       <ol class="steps">
         {#each ["Força mínima", "Linearidade", "Degrau"] as name, i (name)}
-          <li class:done={step > i + 1} class:active={step === i + 1}><span>{i + 1}</span>{name}</li>
+          <li class:done={step > i + 1} class:active={step === i + 1}>
+            <span>{i + 1}</span>{name}
+          </li>
         {/each}
       </ol>
 
@@ -184,16 +202,16 @@
         <p>Apoie as mãos de leve no volante, sem segurar firme. A força vai subir aos poucos, alternando os lados.</p>
         <p>Aperte <b>Começar</b> (ou qualquer botão do volante) e, assim que sentir o volante se mexer, aperte de novo.</p>
         <div class="actions">
-          <button class="primary big" onclick={action}>Começar</button>
-          <button class="ghost" onclick={cancel}>Cancelar</button>
+          <button type="button" class="primary big" onclick={action}>Começar</button>
+          <button type="button" class="ghost" onclick={cancel}>Cancelar</button>
         </div>
       {:else if progress?.state === "feeling"}
         <h2>Teste 1: sentiu o volante se mexer?</h2>
         <div class="meter"><div style="width: {Math.min(100, progress.level_percent * 4)}%"></div></div>
-        <p class="muted">Força atual: {progress.level_percent.toFixed(1)}%</p>
+        <p class="muted mono">Força atual: {progress.level_percent.toFixed(1)}%</p>
         <div class="actions">
-          <button class="primary big" onclick={action}>Senti</button>
-          <button class="ghost" onclick={cancel}>Cancelar</button>
+          <button type="button" class="primary big" onclick={action}>Senti</button>
+          <button type="button" class="ghost" onclick={cancel}>Cancelar</button>
         </div>
       {:else}
         <h2>
@@ -208,8 +226,17 @@
             O volante vai para o centro sozinho.
           {/if}
         </p>
-        <div class="spinner"></div>
-        <div class="actions"><button class="ghost" onclick={cancel}>Cancelar</button></div>
+        <div class="wheel-anim-wrap">
+          <svg viewBox="-40 -40 80 80" class="wheel-anim" aria-hidden="true">
+            <circle r="30" fill="none" stroke="#2d374e" stroke-width="6" />
+            <path d="M -26 -2 H -8 M 8 -2 H 26 M 0 8 V 28" stroke="#c8d0e0" stroke-width="5" stroke-linecap="round" />
+            <circle r="8" fill="#131722" stroke="var(--accent)" stroke-width="2" />
+            <rect x="-2.5" y="-33" width="5" height="9" rx="2" fill="var(--accent)" />
+          </svg>
+        </div>
+        <div class="actions">
+          <button type="button" class="ghost" onclick={cancel}>Cancelar</button>
+        </div>
       {/if}
     </section>
   {:else if phase === "intro"}
@@ -222,33 +249,43 @@
         <li>Leva menos de um minuto. O ganho e a autocentragem voltam ao que estavam no fim.</li>
       </ul>
       <div class="actions">
-        <button class="primary big" onclick={start}>Iniciar testes</button>
-        <button class="ghost" onclick={() => (phase = "idle")}>Voltar</button>
+        <button type="button" class="primary big" onclick={start}>Iniciar testes</button>
+        <button type="button" class="ghost" onclick={() => (phase = "idle")}>Voltar</button>
       </div>
     </section>
   {:else}
     <section class="toolbar">
       <div>
-        <h2>Testes de force feedback</h2>
+        <h2>TESTES DE FORCE FEEDBACK</h2>
         <p class="muted">
           Mede latência, velocidade, aceleração e a menor força que o motor entrega{wheelName ? ` no ${wheelName}` : ""}.
         </p>
       </div>
       <div class="actions">
-        <button class="ghost" onclick={importCsv}>Importar CSV…</button>
-        <button class="ghost" disabled={!report || !tauri} onclick={exportCsv}>Exportar CSV…</button>
-        <button class="primary" disabled={!canRun} onclick={() => (phase = "intro")}>
+        <button type="button" class="ghost" onclick={importCsv}>Importar CSV…</button>
+        <button type="button" class="ghost" disabled={!report || !tauri} onclick={exportCsv}>Exportar CSV…</button>
+        <button type="button" class="primary" disabled={!canRun} onclick={() => (phase = "intro")}>
           {report ? "Testar de novo" : "Iniciar testes"}
         </button>
       </div>
     </section>
 
     {#if report}
-      <section class="metrics">
-        {#each cards as [label, value, unit, hint] (label)}
+      <section class="hero-metrics">
+        {#each heroCards as [label, value, unit, hint] (label)}
+          <div class="hero-card">
+            <span class="m-label">{label}</span>
+            <span class="hero-value mono">{value}<small>{unit}</small></span>
+            <span class="m-hint">{hint}</span>
+          </div>
+        {/each}
+      </section>
+
+      <section class="tech-metrics">
+        {#each techCards as [label, value, unit, hint] (label)}
           <div class="metric">
             <span class="m-label">{label}</span>
-            <span class="m-value">{value}<small>{unit}</small></span>
+            <span class="m-value mono">{value}<small>{unit}</small></span>
             {#if hint}<span class="m-hint">{hint}</span>{/if}
           </div>
         {/each}
@@ -296,40 +333,243 @@
 </div>
 
 <style>
-  .bench { padding: 18px 22px 22px; display: grid; gap: 18px; }
-  .card { background: var(--card); border: 1px solid var(--line); border-radius: 14px; padding: 18px; }
-  h2 { margin: 0 0 6px; font-size: 15px; font-weight: 600; }
-  p { margin: 6px 0; font-size: 13px; line-height: 1.5; color: #c9cedb; }
-  .muted { color: var(--muted); }
-  .banner { padding: 10px 14px; border-radius: 10px; background: #3a1a1d; border: 1px solid #5c2a2f; color: #ffb4b4; font-size: 13px; }
-  .toolbar { display: flex; justify-content: space-between; align-items: flex-start; gap: 16px; flex-wrap: wrap; }
-  .actions { display: flex; gap: 8px; align-items: center; margin-top: 4px; }
-  button {
-    font: inherit; font-size: 13px; border-radius: 8px; padding: 7px 12px; cursor: pointer;
-    border: 1px solid var(--line); background: var(--card); color: var(--text);
+  .bench {
+    padding: 16px 20px 22px;
+    display: grid;
+    gap: 16px;
   }
-  button:disabled { opacity: 0.5; cursor: default; }
-  button.primary { background: var(--accent); border-color: var(--accent); color: #fff; font-weight: 600; }
-  button.ghost { background: transparent; }
-  button.big { padding: 10px 22px; font-size: 14px; }
-  .run { max-width: 640px; }
-  .steps { list-style: none; display: flex; gap: 18px; padding: 0; margin: 0 0 18px; font-size: 12px; color: var(--muted); }
-  .steps li { display: flex; align-items: center; gap: 7px; }
-  .steps span { width: 20px; height: 20px; border-radius: 50%; display: grid; place-items: center; background: #1c2029; border: 1px solid var(--line); font-size: 11px; }
-  .steps li.active { color: var(--text); }
-  .steps li.active span { background: var(--accent); border-color: var(--accent); color: #fff; }
-  .steps li.done span { background: #1e3a2c; border-color: #2c5a42; color: var(--throttle); }
-  .checklist { margin: 8px 0 16px; padding-left: 18px; font-size: 13px; line-height: 1.7; color: #c9cedb; }
-  .meter { height: 10px; background: #1c2029; border: 1px solid var(--line); border-radius: 999px; overflow: hidden; margin: 14px 0 4px; }
-  .meter div { height: 100%; background: var(--accent); transition: width 80ms linear; }
-  .spinner { width: 28px; height: 28px; margin: 14px 0; border-radius: 50%; border: 3px solid #262b37; border-top-color: var(--accent); animation: spin 0.8s linear infinite; }
-  @keyframes spin { to { transform: rotate(360deg); } }
-  .metrics { display: grid; grid-template-columns: repeat(auto-fill, minmax(170px, 1fr)); gap: 10px; }
-  .metric { background: var(--card); border: 1px solid var(--line); border-radius: 12px; padding: 12px 14px; display: grid; gap: 2px; }
-  .m-label { font-size: 11px; color: var(--muted); }
-  .m-value { font-size: 22px; font-weight: 650; letter-spacing: -0.02em; font-variant-numeric: tabular-nums; }
-  .m-value small { font-size: 12px; font-weight: 500; color: var(--muted); margin-left: 4px; }
-  .m-hint { font-size: 11px; color: #6f778a; }
-  .charts { display: grid; grid-template-columns: repeat(auto-fit, minmax(420px, 1fr)); gap: 14px; }
-  .empty-bench p { color: var(--muted); }
+  .card {
+    background: linear-gradient(180deg, var(--card-top) 0%, var(--card-bot) 100%);
+    border: 1px solid var(--line);
+    border-radius: 14px;
+    padding: 18px 20px;
+    box-shadow: inset 0 1px 0 var(--line-hi), 0 10px 28px rgba(0, 0, 0, 0.42);
+  }
+  .mono {
+    font-family: ui-monospace, SFMono-Regular, Menlo, monospace;
+    font-variant-numeric: tabular-nums;
+  }
+  h2 {
+    margin: 0 0 4px;
+    font-size: 12px;
+    font-weight: 700;
+    letter-spacing: 0.08em;
+    color: #c8d0e0;
+  }
+  p {
+    margin: 4px 0 0;
+    font-size: 12.5px;
+    line-height: 1.5;
+    color: #c9cedb;
+  }
+  .muted {
+    color: var(--muted);
+  }
+  .banner {
+    padding: 10px 14px;
+    border-radius: 10px;
+    background: rgba(127, 29, 29, 0.35);
+    border: 1px solid rgba(248, 113, 113, 0.38);
+    color: #fecaca;
+    font-size: 12.5px;
+  }
+  .toolbar {
+    display: flex;
+    justify-content: space-between;
+    align-items: center;
+    gap: 16px;
+    flex-wrap: wrap;
+  }
+  .actions {
+    display: flex;
+    gap: 8px;
+    align-items: center;
+  }
+  button {
+    font: inherit;
+    font-size: 12.5px;
+    border-radius: 9px;
+    padding: 7px 13px;
+    cursor: pointer;
+    border: 1px solid var(--line);
+    background: #141926;
+    color: var(--text);
+  }
+  button:hover:not(:disabled) {
+    border-color: #36435e;
+  }
+  button:disabled {
+    opacity: 0.45;
+    cursor: default;
+  }
+  button.primary {
+    background: var(--accent);
+    border-color: var(--accent);
+    color: var(--accent-ink);
+    font-weight: 700;
+  }
+  button.ghost {
+    background: transparent;
+  }
+  button.big {
+    padding: 10px 22px;
+    font-size: 13.5px;
+  }
+
+  .run {
+    max-width: 660px;
+    margin: 12px auto 0;
+    width: 100%;
+  }
+  .run h2 {
+    font-size: 16px;
+    letter-spacing: -0.01em;
+    color: var(--text);
+    margin-bottom: 8px;
+  }
+  .steps {
+    list-style: none;
+    display: flex;
+    flex-wrap: wrap;
+    gap: 16px;
+    padding: 0;
+    margin: 0 0 18px;
+    font-size: 12px;
+    color: var(--muted);
+  }
+  .steps li {
+    display: flex;
+    align-items: center;
+    gap: 7px;
+  }
+  .steps span {
+    width: 22px;
+    height: 22px;
+    border-radius: 999px;
+    display: grid;
+    place-items: center;
+    background: var(--well);
+    border: 1px solid var(--line);
+    font-size: 11px;
+    font-weight: 700;
+  }
+  .steps li.active {
+    color: var(--text);
+    font-weight: 600;
+  }
+  .steps li.active span {
+    background: var(--accent);
+    border-color: var(--accent);
+    color: var(--accent-ink);
+    box-shadow: 0 0 10px var(--accent-glow);
+  }
+  .steps li.done span {
+    background: rgba(16, 185, 129, 0.16);
+    border-color: rgba(52, 211, 153, 0.45);
+    color: var(--throttle);
+  }
+  .checklist {
+    margin: 8px 0 18px;
+    padding-left: 18px;
+    font-size: 13px;
+    line-height: 1.75;
+    color: #c9cedb;
+  }
+  .meter {
+    height: 10px;
+    background: var(--well);
+    border: 1px solid var(--line);
+    border-radius: 999px;
+    overflow: hidden;
+    margin: 14px 0 6px;
+  }
+  .meter div {
+    height: 100%;
+    background: var(--accent);
+    box-shadow: 0 0 12px var(--accent-glow);
+    transition: width 80ms linear;
+  }
+  .wheel-anim-wrap {
+    margin: 18px 0;
+  }
+  .wheel-anim {
+    width: 68px;
+    height: 68px;
+    animation: oscillate 1.1s ease-in-out infinite alternate;
+  }
+  @keyframes oscillate {
+    from { transform: rotate(-42deg); }
+    to { transform: rotate(42deg); }
+  }
+
+  .hero-metrics {
+    display: grid;
+    grid-template-columns: repeat(auto-fit, minmax(220px, 1fr));
+    gap: 12px;
+  }
+  .hero-card {
+    background: linear-gradient(180deg, var(--card-top) 0%, var(--card-bot) 100%);
+    border: 1px solid var(--line);
+    border-top: 2px solid var(--accent);
+    border-radius: 14px;
+    padding: 14px 16px;
+    display: grid;
+    gap: 4px;
+    box-shadow: inset 0 1px 0 var(--line-hi), 0 10px 24px rgba(0, 0, 0, 0.4);
+  }
+  .hero-value {
+    font-size: 32px;
+    font-weight: 700;
+    letter-spacing: -0.02em;
+    color: var(--text);
+  }
+  .hero-value small {
+    font-size: 13px;
+    font-weight: 600;
+    color: var(--accent);
+    margin-left: 5px;
+  }
+
+  .tech-metrics {
+    display: grid;
+    grid-template-columns: repeat(auto-fill, minmax(165px, 1fr));
+    gap: 10px;
+  }
+  .metric {
+    background: #10141f;
+    border: 1px solid #222a3c;
+    border-radius: 11px;
+    padding: 11px 14px;
+    display: grid;
+    gap: 2px;
+  }
+  .m-label {
+    font-size: 11px;
+    font-weight: 600;
+    color: var(--muted);
+  }
+  .m-value {
+    font-size: 20px;
+    font-weight: 700;
+    letter-spacing: -0.02em;
+    color: #e6ebf5;
+  }
+  .m-value small {
+    font-size: 11.5px;
+    font-weight: 500;
+    color: var(--muted);
+    margin-left: 4px;
+  }
+  .m-hint {
+    font-size: 11px;
+    color: #6f7a94;
+  }
+  .charts {
+    display: grid;
+    grid-template-columns: repeat(auto-fit, minmax(420px, 1fr));
+    gap: 14px;
+  }
+  .empty-bench p {
+    color: var(--muted);
+  }
 </style>

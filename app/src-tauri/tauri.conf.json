@@ -13,15 +13,17 @@
     "windows": [
       {
         "title": "Cascavel",
-        "width": 960,
-        "height": 640,
+        "width": 1120,
+        "height": 700,
+        "minWidth": 820,
+        "minHeight": 560,
         "label": "main"
       },
       {
         "label": "overlay",
         "title": "Cascavel overlay",
         "url": "/overlay",
-        "width": 230,
+        "width": 260,
         "height": 92,
         "x": 24,
         "y": 24,
