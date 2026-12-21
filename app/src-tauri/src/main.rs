@@ -2,5 +2,5 @@
 #![cfg_attr(not(debug_assertions), windows_subsystem = "windows")]
 
 fn main() {
-    oversteer_app_lib::run()
+    cascavel_app_lib::run()
 }

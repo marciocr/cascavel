@@ -1,22 +1,23 @@
-//! `oversteer` command line, with the options of the Python app's
+//! `cascavel` command line, with the options of the Python app's
 //! `application.py`.
 
 use std::path::PathBuf;
 use std::process::ExitCode;
 use std::time::Duration;
 
-use clap::{ArgAction, Parser};
-use oversteer_core::{
+use cascavel_core::{
     apply, bench, list_wheels, spawn_reader, Control, Profile, Store, WheelInfo, WHEELS,
 };
+use clap::{ArgAction, Parser};
 
 fn percent() -> clap::builder::RangedI64ValueParser<u8> {
     clap::value_parser!(u8).range(0..=100)
 }
 
-/// Oversteer: steering wheel manager for Linux.
+/// Cascavel: steering wheel manager for Linux, made for the Microsoft SideWinder
+/// Force Feedback Wheel. A fork of Oversteer.
 #[derive(Parser)]
-#[command(version, about)]
+#[command(name = "cascavel", version, about)]
 struct Args {
     /// Event device to use (default: first connected wheel).
     #[arg(long)]
@@ -79,7 +80,7 @@ struct Args {
     show: bool,
     /// Pretend the wheel has a Logitech driver (fake settings files), to
     /// try range, modes and the other driver settings on any wheel. Same
-    /// as OVERSTEER_SIMULATE=1.
+    /// as CASCAVEL_SIMULATE=1.
     #[arg(long)]
     simulate: bool,
 
@@ -101,7 +102,7 @@ struct Args {
 
     /// Run this command after applying the settings, and exit with its
     /// status (companion mode). In Steam launch options:
-    /// `oversteer -p <profile> -- %command%`
+    /// `cascavel -p <profile> -- %command%`
     #[arg(last = true, value_name = "COMMAND")]
     command: Vec<String>,
 }
@@ -162,7 +163,7 @@ fn run(args: Args) -> Result<(), String> {
     }
     if args.simulate {
         // Before any other thread starts.
-        std::env::set_var(oversteer_core::sysfs::SIMULATE_ENV, "1");
+        std::env::set_var(cascavel_core::sysfs::SIMULATE_ENV, "1");
     }
     if let Some(csv) = &args.analyze {
         let text = std::fs::read_to_string(csv).map_err(|e| format!("{}: {e}", csv.display()))?;
@@ -200,17 +201,17 @@ fn run(args: Args) -> Result<(), String> {
         // Companion mode still starts the game without a wheel, like the
         // Python app.
         Err(e) if !args.command.is_empty() => {
-            eprintln!("oversteer: {e}; starting the command anyway");
+            eprintln!("cascavel: {e}; starting the command anyway");
             return run_command(&args.command);
         }
         Err(e) => return Err(e),
     };
     let mut wheel = wheel;
     if let Some(dir) = &wheel.sysfs {
-        let bad = oversteer_core::Sysfs::new(dir).permission_problems();
+        let bad = cascavel_core::Sysfs::new(dir).permission_problems();
         if !bad.is_empty() {
             eprintln!(
-                "oversteer: no permission to change {} on {}; install the udev rules from data/udev \
+                "cascavel: no permission to change {} on {}; install the udev rules from data/udev \
                  (sudo cp data/udev/*.rules /etc/udev/rules.d/ && sudo udevadm control --reload && \
                  sudo udevadm trigger), then reconnect the wheel",
                 bad.join(", "),
@@ -231,7 +232,7 @@ fn run(args: Args) -> Result<(), String> {
         if report.reconnected {
             if let Some(w) = ctl.wheel() {
                 eprintln!(
-                    "oversteer: wheel is now {} ({})",
+                    "cascavel: wheel is now {} ({})",
                     w.name,
                     w.devnode.display()
                 );
@@ -240,7 +241,7 @@ fn run(args: Args) -> Result<(), String> {
         }
         if !report.unsupported.is_empty() {
             eprintln!(
-                "oversteer: not supported by {}: {}",
+                "cascavel: not supported by {}: {}",
                 wheel.name,
                 report.unsupported.join(", ")
             );
@@ -426,7 +427,7 @@ fn main() -> ExitCode {
     match run(Args::parse()) {
         Ok(()) => ExitCode::SUCCESS,
         Err(e) => {
-            eprintln!("oversteer: {e}");
+            eprintln!("cascavel: {e}");
             ExitCode::FAILURE
         }
     }

@@ -1,6 +1,6 @@
 [package]
-name = "oversteer-core"
-description = "Device layer for Oversteer: wheel detection, axis normalization and force feedback"
+name = "cascavel-core"
+description = "Device layer for Cascavel: wheel detection, axis normalization and force feedback"
 version.workspace = true
 edition.workspace = true
 license.workspace = true

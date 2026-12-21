@@ -1,3 +1,6 @@
+> O projeto agora se chama **Cascavel** (comando `cascavel`, pacotes `cascavel-*`).
+> Este plano foi escrito quando ainda se chamava Oversteer.
+
 # Plano de migração: Oversteer → Rust + Tauri
 
 Fork pessoal, sem intenção de voltar ao projeto original. Licença: **GPL-3.0** (o fork herda e continua GPL-3.0).
@@ -102,7 +105,7 @@ oversteer-rs/                    (workspace Cargo)
 reencontra o volante pela porta USB, sobreposição de ângulo e medidor de FFB numa
 janela própria, e ângulo pelos botões do volante (`core::buttons`, formato do
 `config.ini` do Python). Nada disso foi testado em volantes Logitech, Thrustmaster
-ou Fanatec; o modo `OVERSTEER_SIMULATE=1` imita o driver com arquivos falsos para
+ou Fanatec; o modo `CASCAVEL_SIMULATE=1` imita o driver com arquivos falsos para
 testar no SideWinder.
 
 ### Fase 4: testes de desempenho e modo companheiro (3 a 5 dias)

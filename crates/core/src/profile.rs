@@ -156,14 +156,55 @@ impl Profile {
     }
 }
 
-/// `$XDG_CONFIG_HOME/oversteer`, or `~/.config/oversteer`.
-pub fn config_dir() -> PathBuf {
+fn config_base() -> PathBuf {
     std::env::var_os("XDG_CONFIG_HOME")
         .filter(|p| !p.is_empty())
         .map(PathBuf::from)
         .or_else(|| std::env::var_os("HOME").map(|h| PathBuf::from(h).join(".config")))
         .unwrap_or_else(|| PathBuf::from("."))
-        .join("oversteer")
+}
+
+/// `$XDG_CONFIG_HOME/cascavel`, or `~/.config/cascavel`.
+///
+/// The first time, profiles of the Python Oversteer app are copied in
+/// (its own folder is left alone).
+pub fn config_dir() -> PathBuf {
+    let dir = config_base().join("cascavel");
+    migrate_from(&legacy_config_dir(), &dir);
+    dir
+}
+
+/// The Python Oversteer app's folder, `~/.config/oversteer`.
+pub fn legacy_config_dir() -> PathBuf {
+    config_base().join("oversteer")
+}
+
+/// Copies `<old>/profiles/*.ini` and `<old>/app.ini` (written by this app
+/// before it was renamed) into `new` when `new` doesn't exist yet. Best
+/// effort: a failure just means starting fresh.
+fn migrate_from(old: &Path, new: &Path) {
+    let old_profiles = old.join("profiles");
+    let old_prefs = old.join("app.ini");
+    if new.exists() || !(old_profiles.is_dir() || old_prefs.is_file()) {
+        return;
+    }
+    let target = new.join("profiles");
+    if ensure_dir(&target).is_err() {
+        return;
+    }
+    if old_prefs.is_file() {
+        let _ = fs::copy(&old_prefs, new.join("app.ini"));
+    }
+    if let Ok(entries) = fs::read_dir(&old_profiles) {
+        for e in entries.flatten() {
+            let p = e.path();
+            if p.extension().is_some_and(|x| x == "ini") {
+                if let Some(name) = p.file_name() {
+                    let _ = fs::copy(&p, target.join(name));
+                }
+            }
+        }
+    }
 }
 
 /// Profile storage, `<config>/profiles` by default.
@@ -319,9 +360,8 @@ impl AppPrefs {
             .unwrap_or_default();
         let last_profile = sections.get("last_profile").cloned().unwrap_or_default();
         // Buttons from app.ini, else from the Python app's config.ini.
-        let python = path
-            .parent()
-            .and_then(|d| fs::read_to_string(d.join("config.ini")).ok())
+        let python = fs::read_to_string(legacy_config_dir().join("config.ini"))
+            .ok()
             .map(|t| parse_ini(&t))
             .and_then(|s| s.get("DEFAULT").cloned());
         let buttons = sections
@@ -378,6 +418,26 @@ mod tests {
         center_wheel = 1\nstart_app_manually = 0\n\n";
 
     #[test]
+    fn copies_oversteer_profiles_once() {
+        let base = std::env::temp_dir().join(format!("cascavel-migrate-{}", std::process::id()));
+        let (old, new) = (base.join("oversteer"), base.join("cascavel"));
+        fs::create_dir_all(old.join("profiles")).unwrap();
+        fs::write(old.join("profiles/WRC 8.ini"), PYTHON_INI).unwrap();
+        fs::write(old.join("profiles/notes.txt"), "x").unwrap();
+        fs::write(old.join("app.ini"), "[last_profile]\n045e:0034 = WRC 8\n").unwrap();
+        migrate_from(&old, &new);
+        assert!(new.join("app.ini").exists());
+        assert!(new.join("profiles/WRC 8.ini").exists());
+        assert!(!new.join("profiles/notes.txt").exists());
+        assert!(old.join("profiles/WRC 8.ini").exists());
+        // Not again once the new folder exists.
+        fs::write(old.join("profiles/Novo.ini"), PYTHON_INI).unwrap();
+        migrate_from(&old, &new);
+        assert!(!new.join("profiles/Novo.ini").exists());
+        fs::remove_dir_all(base).unwrap();
+    }
+
+    #[test]
     fn reads_python_profiles() {
         let p = Profile::from_ini(PYTHON_INI);
         assert_eq!(p.mode.as_deref(), Some("G29"));
@@ -407,7 +467,7 @@ mod tests {
 
     #[test]
     fn store_crud() {
-        let dir = std::env::temp_dir().join(format!("oversteer-test-{}", std::process::id()));
+        let dir = std::env::temp_dir().join(format!("cascavel-test-{}", std::process::id()));
         let _ = fs::remove_dir_all(&dir);
         let s = Store::new(&dir);
         assert!(s.list().unwrap().is_empty());
@@ -445,7 +505,7 @@ mod tests {
 
     #[test]
     fn app_prefs_round_trip() {
-        let path = std::env::temp_dir().join(format!("oversteer-prefs-{}.ini", std::process::id()));
+        let path = std::env::temp_dir().join(format!("cascavel-prefs-{}.ini", std::process::id()));
         let mut p = AppPrefs::load(path.clone());
         p.last_profile.insert("045e:0034".into(), "Rally".into());
         p.save().unwrap();

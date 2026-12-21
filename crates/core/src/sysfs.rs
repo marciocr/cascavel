@@ -212,8 +212,8 @@ impl Sysfs {
     }
 }
 
-/// Turns on simulation: `OVERSTEER_SIMULATE=1`.
-pub const SIMULATE_ENV: &str = "OVERSTEER_SIMULATE";
+/// Turns on simulation: `CASCAVEL_SIMULATE=1`.
+pub const SIMULATE_ENV: &str = "CASCAVEL_SIMULATE";
 
 pub fn simulating() -> bool {
     std::env::var_os(SIMULATE_ENV).is_some_and(|v| !v.is_empty() && v != "0")
@@ -247,7 +247,7 @@ pub fn simulated_dir(id: crate::ids::UsbId, max_range: u16) -> io::Result<PathBu
         .map(PathBuf::from)
         .unwrap_or_else(std::env::temp_dir);
     let dir = base
-        .join("oversteer-sim")
+        .join("cascavel-sim")
         .join(format!("{:04x}-{:04x}", id.vendor, id.product));
     fs::create_dir_all(&dir)?;
     let range = max_range.to_string();
@@ -327,7 +327,7 @@ mod tests {
         use std::sync::atomic::{AtomicU32, Ordering};
         static N: AtomicU32 = AtomicU32::new(0);
         let dir = std::env::temp_dir().join(format!(
-            "oversteer-sysfs-{}-{}",
+            "cascavel-sysfs-{}-{}",
             std::process::id(),
             N.fetch_add(1, Ordering::Relaxed)
         ));

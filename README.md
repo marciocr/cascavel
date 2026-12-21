@@ -1,24 +1,40 @@
-# Oversteer - Steering Wheel Manager for Linux
+# Cascavel — steering wheel manager for Linux
 
-> **Rust + Tauri rewrite (work in progress).** This fork is being ported to Rust
-> with a Tauri UI; see `PLANO-MIGRACAO-RUST-TAURI.md`. The Python app below still
-> works. The new code lives in `crates/` (core library and CLI) and `app/` (Tauri):
->
-> ```
-> cargo test --workspace                         # core tests
-> cargo run -p oversteer-cli -- --supported      # CLI
-> cd app && pnpm install && pnpm tauri dev       # desktop app
-> ```
->
-> Companion mode, e.g. in Steam launch options: `oversteer -p MyProfile -- %command%`.
-> Force feedback tests: `oversteer --bench --export run.csv`, or the "Testes de FFB"
-> tab in the app; `oversteer --analyze run.csv` also reads the Python app's CSVs.
->
-> Logitech/Thrustmaster/Fanatec driver settings (range, modes, pedals, spring/damper/
-> friction, FFB LEDs, FFB meter and range overlays, range from the wheel's buttons)
-> are ported but untested on those wheels. To try them on any wheel, simulate the
-> driver: `oversteer --simulate --show`, or `OVERSTEER_SIMULATE=1 pnpm tauri dev`.
+Cascavel is a Rust + Tauri steering wheel manager for Linux, built around the
+Microsoft SideWinder Force Feedback Wheel (USB). It also keeps support for the
+other wheels Oversteer handles. The name is Portuguese for rattlesnake: the
+sidewinder is a desert rattlesnake.
 
+Cascavel is a fork of [Oversteer](https://github.com/berarma/oversteer) by
+Bernat Arlandis and contributors, and is licensed, like it, under the GNU GPL
+version 3 or later. It is not affiliated with Microsoft; "SideWinder" is a
+trademark of Microsoft Corporation and is used here only to name the hardware
+it supports.
+
+```
+cargo test --workspace                         # core tests
+cargo run -p cascavel-cli -- --supported       # CLI (the command is `cascavel`)
+cd app && pnpm install && pnpm tauri dev       # desktop app
+```
+
+- Profiles live in `~/.config/cascavel/profiles` and use Oversteer's format; on
+  first run, Oversteer's profiles are copied there.
+- Companion mode, e.g. in Steam launch options: `cascavel -p MyProfile -- %command%`.
+- Force feedback tests: `cascavel --bench --export run.csv`, or the "Testes de FFB"
+  tab in the app; `cascavel --analyze run.csv` also reads Oversteer's CSVs.
+- Logitech/Thrustmaster/Fanatec driver settings (range, modes, pedals, spring/damper/
+  friction, FFB LEDs, FFB meter and range overlays, range from the wheel's buttons)
+  are ported but untested on those wheels. To try them on any wheel, simulate the
+  driver: `cascavel --simulate --show`, or `CASCAVEL_SIMULATE=1 pnpm tauri dev`.
+
+The migration plan is in `PLANO-MIGRACAO-RUST-TAURI.md`.
+
+---
+
+## The original Oversteer (Python)
+
+The Python application this project started from is still in this repository
+(`oversteer/`, built with Meson). Its README follows.
 
 <p align="center">
   <img src="data/oversteer-readme.png">

@@ -1,4 +1,4 @@
-//! Tauri side of Oversteer: commands the UI calls and events it listens to.
+//! Tauri side of Cascavel: commands the UI calls and events it listens to.
 //!
 //! Events:
 //! - `wheels`: `WheelInfo[]` whenever the connected wheels change
@@ -12,14 +12,14 @@ use std::sync::mpsc::{channel, Sender};
 use std::sync::{Arc, Mutex};
 use std::time::Duration;
 
-use oversteer_core::bench::{
+use cascavel_core::bench::{
     self,
     run::{run_all, Progress, Signals},
     RawData, Report,
 };
-use oversteer_core::buttons::{self, Action, ButtonConfig, ButtonHandler};
-use oversteer_core::sysfs::{ffb_meter_leds, Mode};
-use oversteer_core::{
+use cascavel_core::buttons::{self, Action, ButtonConfig, ButtonHandler};
+use cascavel_core::sysfs::{ffb_meter_leds, Mode};
+use cascavel_core::{
     apply, list_wheels, spawn_reader_with, AppPrefs, Control, FfCaps, Profile, Reader, Store,
     Sysfs, WheelInfo,
 };
@@ -700,7 +700,7 @@ fn bench_start(app: AppHandle, state: Cmd) -> Result<(), String> {
     drop(inner);
 
     std::thread::Builder::new()
-        .name("oversteer-bench-run".into())
+        .name("cascavel-bench-run".into())
         .spawn(move || {
             let emitter = app.clone();
             let result = run_all(&wheel, &signals, move |p| {
@@ -828,15 +828,15 @@ pub fn run() {
             })));
             let handle = app.handle().clone();
             std::thread::Builder::new()
-                .name("oversteer-udev".into())
+                .name("cascavel-udev".into())
                 .spawn(move || watch_wheels(handle))?;
             let handle = app.handle().clone();
             std::thread::Builder::new()
-                .name("oversteer-buttons".into())
+                .name("cascavel-buttons".into())
                 .spawn(move || button_thread(handle, button_rx))?;
             let handle = app.handle().clone();
             std::thread::Builder::new()
-                .name("oversteer-ffbmeter".into())
+                .name("cascavel-ffbmeter".into())
                 .spawn(move || ffb_meter_thread(handle))?;
             Ok(())
         })

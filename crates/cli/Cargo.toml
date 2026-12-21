@@ -1,15 +1,15 @@
 [package]
-name = "oversteer-cli"
-description = "Oversteer command line"
+name = "cascavel-cli"
+description = "Cascavel: steering wheel manager for Linux, made for the Microsoft SideWinder Force Feedback Wheel"
 version.workspace = true
 edition.workspace = true
 license.workspace = true
 
 [[bin]]
-name = "oversteer"
+name = "cascavel"
 path = "src/main.rs"
 
 [dependencies]
-oversteer-core.workspace = true
+cascavel-core.workspace = true
 clap = { version = "4", features = ["derive"] }
 serde_json = "1.0.157"

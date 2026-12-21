@@ -2,7 +2,7 @@
 //! come from running oversteer/linear_chart.py and performance_chart.py
 //! on the same file (synthetic wheel data, 240° range).
 
-use oversteer_core::bench;
+use cascavel_core::bench;
 
 fn close(a: f64, b: f64, what: &str) {
     assert!(

@@ -183,7 +183,7 @@ pub fn spawn_reader_with(
     let stop = Arc::new(AtomicBool::new(false));
     let stop2 = stop.clone();
     let handle = std::thread::Builder::new()
-        .name("oversteer-reader".into())
+        .name("cascavel-reader".into())
         .spawn(move || {
             let mut dirty = false;
             let mut last_sent = Instant::now();

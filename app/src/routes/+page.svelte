@@ -211,7 +211,7 @@
     if (!status) return;
     if (status.dirty && status.profile) {
       const discard = await ask(`As alterações em "${status.profile}" não foram salvas. Trocar mesmo assim?`, {
-        title: "Oversteer", kind: "warning", okLabel: "Trocar", cancelLabel: "Cancelar",
+        title: "Cascavel", kind: "warning", okLabel: "Trocar", cancelLabel: "Cancelar",
       });
       if (!discard) {
         status = { ...status };
@@ -239,7 +239,7 @@
     let overwrite = false;
     if (status.profiles.includes(name)) {
       overwrite = await ask(`Já existe um perfil "${name}". Substituir?`, {
-        title: "Oversteer", kind: "warning", okLabel: "Substituir", cancelLabel: "Cancelar",
+        title: "Cascavel", kind: "warning", okLabel: "Substituir", cancelLabel: "Cancelar",
       });
       if (!overwrite) return;
     }
@@ -251,14 +251,14 @@
     const name = status?.profile;
     if (!name) return;
     const yes = await ask(`Apagar o perfil "${name}"? Isso não pode ser desfeito.`, {
-      title: "Oversteer", kind: "warning", okLabel: "Apagar", cancelLabel: "Cancelar",
+      title: "Cascavel", kind: "warning", okLabel: "Apagar", cancelLabel: "Cancelar",
     });
     if (yes) run("delete_profile", { name });
   }
 
   async function importProfile() {
     menuOpen = false;
-    const path = await open({ filters: [{ name: "Perfil do Oversteer", extensions: ["ini"] }] });
+    const path = await open({ filters: [{ name: "Perfil (Cascavel ou Oversteer)", extensions: ["ini"] }] });
     if (typeof path === "string") run("import_profile", { path });
   }
 
@@ -268,7 +268,7 @@
     if (!name) return;
     const path = await save({
       defaultPath: `${name}.ini`,
-      filters: [{ name: "Perfil do Oversteer", extensions: ["ini"] }],
+      filters: [{ name: "Perfil (Cascavel ou Oversteer)", extensions: ["ini"] }],
     });
     if (!path) return;
     try {
@@ -288,7 +288,7 @@
         <circle cx="12" cy="12" r="2.2" fill="currentColor" />
         <path d="M3.5 10.5h6M14.5 10.5h6M12 14.2V21" stroke="currentColor" stroke-width="2" fill="none" />
       </svg>
-      <span>Oversteer</span>
+      <span>Cascavel</span>
     </div>
 
     <nav class="tabs" aria-label="Seções">
@@ -386,7 +386,7 @@
     {#if status.permission_problems.length > 0}
       <div class="note">
         Sem permissão para mudar os ajustes do driver ({status.permission_problems.join(", ")}). Instale as regras
-        udev que vêm com o Oversteer e reconecte o volante:
+        udev que vêm com o Cascavel e reconecte o volante:
         <code>sudo cp data/udev/*.rules /etc/udev/rules.d/ &amp;&amp; sudo udevadm control --reload &amp;&amp; sudo udevadm trigger</code>
       </div>
     {/if}

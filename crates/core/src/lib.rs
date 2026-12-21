@@ -1,4 +1,4 @@
-//! Oversteer core: everything that talks to the wheel, with no UI.
+//! Cascavel core: everything that talks to the wheel, with no UI.
 
 pub mod bench;
 pub mod buttons;

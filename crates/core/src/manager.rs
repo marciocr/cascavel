@@ -25,7 +25,7 @@ pub struct WheelInfo {
     /// wheel come back with another id.
     #[serde(skip)]
     pub usb_port: Option<PathBuf>,
-    /// `sysfs` is a simulated driver directory (`OVERSTEER_SIMULATE=1`).
+    /// `sysfs` is a simulated driver directory (`CASCAVEL_SIMULATE=1`).
     pub simulated: bool,
 }
 
@@ -38,7 +38,7 @@ fn prop(dev: &udev::Device, key: &str) -> Option<String> {
         .map(|v| v.to_string_lossy().into_owned())
 }
 
-/// Lists connected wheels that Oversteer supports.
+/// Lists connected wheels that Cascavel supports.
 pub fn list_wheels() -> std::io::Result<Vec<WheelInfo>> {
     let mut e = udev::Enumerator::new()?;
     e.match_subsystem("input")?;

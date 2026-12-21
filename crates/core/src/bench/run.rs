@@ -113,7 +113,7 @@ impl Capture {
             signals.action.clone(),
         );
         let handle = thread::Builder::new()
-            .name("oversteer-bench".into())
+            .name("cascavel-bench".into())
             .spawn(move || {
                 use std::os::fd::AsRawFd;
                 while !stop2.load(Ordering::Relaxed) {
